@@ -755,7 +755,7 @@ func TestCursorMcpLoginWorkspaceSurvivesWorktreeRemoval(t *testing.T) {
 	prepareWorktree := func(name string) (string, string, string) {
 		t.Helper()
 		envRoot := filepath.Join(root, name)
-		worktree := filepath.Join(envRoot, "workdir")
+		worktree := filepath.Join(envRoot, localWorktreeDirName)
 		gitRun(t, repo, "worktree", "add", "-b", "agent/"+name, worktree)
 		env := &Environment{}
 		if err := prepareCursorMcp(env, envRoot, worktree, mcpConfig, "", store, "", &sidecarManifest{}, nil); err != nil {

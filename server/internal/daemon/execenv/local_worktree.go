@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -354,7 +355,11 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 		return nil, fmt.Errorf("execenv: %q is not inside its repository root %q", localPath, gitRoot)
 	}
 
-	worktreePath := filepath.Join(params.EnvRoot, localWorktreeDirName)
+	envRoot, err := filepath.EvalSymlinks(params.EnvRoot)
+	if err != nil {
+		return nil, fmt.Errorf("execenv: resolve task root: %w", err)
+	}
+	worktreePath := filepath.Join(envRoot, localWorktreeDirName)
 
 	// Everything below mutates the repo's worktree admin state or its refs, so
 	// take the per-repo lock first. It covers the stale-path cleanup, which runs
@@ -368,11 +373,13 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	}
 	defer unlock()
 
-	if _, statErr := os.Stat(worktreePath); statErr == nil {
+	if _, statErr := os.Lstat(worktreePath); statErr == nil {
 		// Prepare wipes and recreates envRoot, so an existing worktree path
 		// means a stale registration in the user's repo pointing here. Remove
 		// both rather than failing the task.
-		removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+		if err := removeLocalWorktreeDir(gitRoot, worktreePath, logger); err != nil {
+			return nil, err
+		}
 	}
 
 	// Self-heal registrations orphaned by a crashed daemon: their env roots are
@@ -1094,82 +1101,112 @@ func (e *WorktreeCleanupError) Error() string {
 
 func (e *WorktreeCleanupError) Unwrap() error { return e.Err }
 
-// worktreeRemoveAttempts bounds how many times removeLocalWorktreeDir retries
-// the git removal + manual fallback sequence when the directory refuses to go
-// away. Three covers the observed Windows shapes (a handle released a moment
-// later, a scanner or indexer holding a file open) without hanging a daemon
-// slot on a permanently locked path.
+// Non-Windows cleanup keeps the fork's bounded test-and-retry behavior.
+// Windows needs a longer budget for handles released after a process exits.
 const worktreeRemoveAttempts = 3
+const worktreeRemoveMaxAttempts = 5
 
-// Test seams for the removal failure shapes that git's own exit status cannot
-// reproduce deterministically on every platform: `worktree remove --force`
-// reporting success while the directory survives, and RemoveAll failing a
-// bounded number of times before succeeding. Tests swap them; production
-// always runs the real implementations.
 var (
 	worktreeRemoveGit        = runGit
-	worktreeRemoveAll        = os.RemoveAll
+	worktreeRemoveAll        = (*os.Root).RemoveAll
 	worktreeRemoveRetryDelay = 200 * time.Millisecond
 )
 
-// removeLocalWorktreeDir unregisters the worktree from the user's repo and
-// deletes its directory. The branch is deliberately left alone — it is the
-// task's deliverable.
-//
-// On Windows, `git worktree remove --force` can report success while the
-// directory is still on disk (a handle released a moment later, a scanner
-// holding a file open), and can fail the same way. Both shapes get the same
-// bounded sequence: run git's removal, then — whenever the directory entry
-// still exists, whatever git's exit status said — delete the directory
-// directly and prune the now dangling registration. The loop retries that
-// sequence with a short delay; only a directory that survives every attempt
-// is an error, and a cleanup-only one at that (see WorktreeCleanupError).
+// removeLocalWorktreeDir unregisters the worktree and deletes its directory.
+// The branch, including any completed delivery, is preserved.
 func removeLocalWorktreeDir(gitRoot, worktreePath string, logger *slog.Logger) error {
-	var lastErr error
-	for attempt := 1; attempt <= worktreeRemoveAttempts; attempt++ {
-		if out, err := worktreeRemoveGit(gitRoot, "worktree", "remove", "--force", worktreePath); err != nil {
-			lastErr = err
-			if logger != nil {
-				logger.Warn("execenv: git worktree remove failed; falling back to a direct delete",
-					"path", worktreePath, "attempt", attempt, "output", out, "error", err)
-			}
-		}
-		if worktreeDirGone(worktreePath) {
+	attempts := worktreeRemoveAttempts
+	if runtime.GOOS == "windows" {
+		attempts = worktreeRemoveMaxAttempts
+	}
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		err = removeLocalWorktreeDirOnce(gitRoot, worktreePath, logger)
+		if err == nil {
 			return nil
 		}
-		// The directory entry is still there — git either reported success and
-		// left it behind, or failed outright. Delete it ourselves and drop the
-		// dangling registration so the user's repo isn't left listing a
-		// worktree that no longer exists.
-		if rmErr := worktreeRemoveAll(worktreePath); rmErr != nil {
-			lastErr = rmErr
-			if logger != nil {
-				logger.Warn("execenv: remove worktree directory failed",
-					"path", worktreePath, "attempt", attempt, "error", rmErr)
-			}
+		if attempt == attempts-1 {
+			break
 		}
-		if out, pruneErr := runGit(gitRoot, "worktree", "prune"); pruneErr != nil && logger != nil {
-			logger.Warn("execenv: git worktree prune failed", "output", out, "error", pruneErr)
+		backoff := worktreeRemoveRetryDelay
+		if runtime.GOOS == "windows" && backoff == 200*time.Millisecond {
+			backoff = time.Duration(250*(1<<attempt)) * time.Millisecond
 		}
-		if worktreeDirGone(worktreePath) {
-			return nil
+		if logger != nil {
+			logger.Info("execenv: retrying worktree removal",
+				"path", worktreePath, "attempt", attempt+1, "backoff", backoff, "error", err)
 		}
-		if attempt < worktreeRemoveAttempts {
-			time.Sleep(worktreeRemoveRetryDelay)
-		}
+		time.Sleep(backoff)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("git worktree remove reported success but left the directory in place")
-	}
-	return fmt.Errorf("worktree directory %s still exists after %d removal attempts: %w",
-		worktreePath, worktreeRemoveAttempts, lastErr)
+	return fmt.Errorf("worktree directory %s still exists after %d removal attempts: %w", worktreePath, attempts, err)
 }
 
-// worktreeDirGone reports that no directory entry remains at path. Lstat, not
-// Stat: a broken symlink is still a stale entry occupying the handoff path.
+func removeLocalWorktreeDirOnce(gitRoot, worktreePath string, logger *slog.Logger) error {
+	worktreePath = filepath.Clean(worktreePath)
+	parent, name := filepath.Dir(worktreePath), filepath.Base(worktreePath)
+	if !filepath.IsAbs(parent) || name != localWorktreeDirName {
+		return fmt.Errorf("invalid task worktree path %q", worktreePath)
+	}
+	resolved, err := filepath.EvalSymlinks(parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve task root: %w", err)
+	}
+	rel, err := filepath.Rel(parent, resolved)
+	if err != nil || rel != "." || !isPlainDir(parent) {
+		return fmt.Errorf("task root changed before worktree cleanup: %q", parent)
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return fmt.Errorf("open task root: %w", err)
+	}
+	defer root.Close()
+
+	var gitErr error
+	info, err := root.Lstat(name)
+	if err == nil && info.Mode().Type() == os.ModeDir {
+		var out string
+		out, gitErr = worktreeRemoveGit(gitRoot, "worktree", "remove", "--force", worktreePath)
+		if gitErr == nil && worktreeDirGone(worktreePath) {
+			return nil
+		}
+		if gitErr != nil && logger != nil {
+			logger.Warn("execenv: git worktree remove failed; attempting direct cleanup",
+				"path", worktreePath, "output", out, "error", gitErr)
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect worktree path: %w", err)
+	}
+
+	// A successful Git exit can still leave the directory or its links on
+	// Windows. Use the opened task root, and unlink a non-directory leaf
+	// without passing it to Git or recursing into its target.
+	if info != nil && info.Mode().Type() != os.ModeDir {
+		err = root.Remove(name)
+	} else {
+		err = worktreeRemoveAll(root, name)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(gitErr, err)
+	}
+	if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return fmt.Errorf("confirm worktree removal: %w", err)
+		}
+		return errors.New("worktree directory still exists after removal fallback")
+	}
+	if out, pruneErr := runGit(gitRoot, "worktree", "prune"); pruneErr != nil && logger != nil {
+		logger.Warn("execenv: git worktree prune failed", "output", out, "error", pruneErr)
+	}
+	return nil
+}
+
+// worktreeDirGone checks the path entry itself, including broken links.
 func worktreeDirGone(path string) bool {
-	_, statErr := os.Lstat(path)
-	return errors.Is(statErr, os.ErrNotExist)
+	_, err := os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // deleteBranch drops a task branch that carries nothing worth keeping — an

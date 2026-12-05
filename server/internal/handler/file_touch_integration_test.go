@@ -37,6 +37,11 @@ type touchFixture struct {
 	claim                                                      filetouch.Claim
 }
 
+func (f touchFixture) daemonContext(ctx context.Context) context.Context {
+	ctx = middleware.WithDaemonContext(ctx, testWorkspaceID, f.daemon)
+	return middleware.WithDaemonTokenOwnerID(ctx, testUserID)
+}
+
 func seedFileTouchFixture(t *testing.T) touchFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -45,14 +50,14 @@ func seedFileTouchFixture(t *testing.T) touchFixture {
 	f.project = dbfx.Project(t, "File touch project")
 	f.resource = dbfx.Insert(t, "project_resource", testutil.Cols{"workspace_id": testWorkspaceID, "project_id": f.project, "resource_type": "local_directory", "resource_ref": `{"local_path":"C:\\fixture","daemon_id":"` + f.daemon + `"}`, "label": "fixture", "position": 0})
 	f.issue = dbfx.Issue(t, "File touch issue", testutil.Cols{"project_id": f.project})
-	agent := dbfx.Agent(t, "File touch agent", f.runtime)
+	agent := dbfx.Agent(t, "File touch agent "+f.daemon, f.runtime)
 	dispatched := time.Now().UTC().Truncate(time.Microsecond)
 	f.claim = filetouch.Claim{ProofVersion: 1, WorkspaceID: testWorkspaceID, ProjectID: f.project, RuntimeID: f.runtime, DaemonID: f.daemon, Provider: "claude", DispatchedAt: dispatched.Format(time.RFC3339Nano), Bindings: []filetouch.Binding{{ResourceID: f.resource, Generation: 1, Root: `C:\fixture`, DaemonID: f.daemon, Mode: "in_place"}}}
 	snapshot, _ := json.Marshal(f.claim)
 	f.task = dbfx.Task(t, agent, testutil.Cols{"runtime_id": f.runtime, "issue_id": f.issue, "status": "running", "dispatched_at": dispatched, "started_at": dispatched, "file_claim_snapshot": string(snapshot)})
 	evidence := filetouch.Execution{ID: f.execution, DispatchedAt: f.claim.DispatchedAt, Cwd: `C:\fixture`, Platform: "windows", ResourceID: f.resource}
 	req := withURLParam(newRequest("POST", "/file-executions", evidence), "taskId", f.task)
-	req = req.WithContext(middleware.WithDaemonContext(req.Context(), testWorkspaceID, f.daemon))
+	req = req.WithContext(f.daemonContext(req.Context()))
 	w := httptest.NewRecorder()
 	testHandler.RegisterTaskFileExecution(w, req)
 	if w.Code != 200 {
@@ -110,7 +115,7 @@ func TestFileTouchIngestR2(t *testing.T) {
 			req := httptest.NewRequest("POST", "/messages", strings.NewReader(body))
 			req = withURLParam(req, "taskId", f.task)
 			if tc.trusted {
-				req = req.WithContext(middleware.WithDaemonContext(req.Context(), testWorkspaceID, f.daemon))
+				req = req.WithContext(f.daemonContext(req.Context()))
 			} else {
 				req.Header.Set("X-User-ID", testUserID)
 				req.Header.Set("X-Workspace-ID", testWorkspaceID)

@@ -130,7 +130,7 @@ func TestBuildDaemonWebSocketIdentityCapturesDaemonAuthPath(t *testing.T) {
 			w := httptest.NewRecorder()
 			var identity daemonws.ClientIdentity
 			var ok bool
-			middleware.DaemonAuth(testHandler.Queries, nil, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			middleware.DaemonAuth(testHandler.Queries, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				identity, ok = testHandler.buildDaemonWebSocketIdentity(w, r, []string{runtimeID}, requestUserID(r))
 			})).ServeHTTP(w, req)
 			if w.Code != http.StatusOK || !ok {
@@ -173,7 +173,7 @@ func TestBuildDaemonWebSocketIdentityRejectsDaemonTokenCrossWorkspaceRuntime(t *
 	req.Header.Set("Authorization", "Bearer "+rawDaemonToken)
 	w := httptest.NewRecorder()
 	accepted := false
-	middleware.DaemonAuth(testHandler.Queries, nil, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	middleware.DaemonAuth(testHandler.Queries, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, accepted = testHandler.buildDaemonWebSocketIdentity(w, r, []string{foreignRuntimeID}, requestUserID(r))
 	})).ServeHTTP(w, req)
 	if accepted {
@@ -203,7 +203,7 @@ func TestBuildDaemonWebSocketIdentityRejectsPATWorkspaceWithoutMembership(t *tes
 	req.Header.Set("Authorization", "Bearer "+rawPAT)
 	w := httptest.NewRecorder()
 	accepted := false
-	middleware.DaemonAuth(testHandler.Queries, nil, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	middleware.DaemonAuth(testHandler.Queries, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, accepted = testHandler.buildDaemonWebSocketIdentity(w, r, []string{foreignRuntimeID}, requestUserID(r))
 	})).ServeHTTP(w, req)
 	if accepted {

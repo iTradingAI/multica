@@ -5,6 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import { BoundedContentEditor } from "./bounded-content-editor";
 import type { ContentEditorRef } from "./content-editor";
 import en from "../locales/en/editor.json";
+import { preprocessMarkdown } from "./utils/preprocess";
+
+vi.mock("./utils/preprocess", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./utils/preprocess")>();
+  return { ...real, preprocessMarkdown: vi.fn(real.preprocessMarkdown) };
+});
 
 vi.mock("../i18n", () => ({
   useT: () => ({ t: (select: (resources: typeof en) => string) => select(en) }),
@@ -17,6 +23,20 @@ function host(value: string, onUpdate: (markdown: string, baseMarkdown: string) 
 }
 
 describe("bounded issue description", () => {
+  it("does not preprocess the initial source again on a controlled rerender", async () => {
+    const value = "# Initial\n\nhttps://example.test";
+    const onUpdate = vi.fn();
+    const ref = createRef<ContentEditorRef>();
+    vi.mocked(preprocessMarkdown).mockClear();
+    const view = render(host(value, onUpdate, ref));
+    await waitFor(() => expect(ref.current?.getMarkdown()).toContain("Initial"));
+    const initCalls = vi.mocked(preprocessMarkdown).mock.calls.length;
+    expect(initCalls).toBeGreaterThan(0);
+    view.rerender(host(value, onUpdate, ref));
+    expect(preprocessMarkdown).toHaveBeenCalledTimes(initCalls);
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
   it("never mounts Tiptap or emits collapsed bytes, and downloads the exact source", async () => {
     const value = `# Original\r\n${"\r\n".repeat(425_984)}End`;
     const onUpdate = vi.fn();

@@ -127,7 +127,7 @@ func testPathIntegrityFullIngest(t *testing.T, mode string) {
 	queries := db.New(pool)
 	h := handler.New(queries, pool, nil, events.New(), nil, nil, nil, nil, handler.Config{})
 	router := chi.NewRouter()
-	router.Use(middleware.DaemonAuth(queries, nil, nil, nil))
+	router.Use(middleware.DaemonAuth(queries, nil, nil))
 	router.Post("/api/daemon/register", h.DaemonRegister)
 	router.Post("/api/daemon/tasks/claim", h.ClaimTasksByRuntime)
 	router.Post("/api/daemon/runtimes/{runtimeId}/tasks/claim", h.ClaimTaskByRuntime)

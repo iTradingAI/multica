@@ -102,12 +102,12 @@ func TestRemoveLocalWorktreeDirRetriesWhileTheDirectoryIsOccupied(t *testing.T) 
 	const failFirst = 2
 	realRemove := worktreeRemoveAll
 	calls := 0
-	worktreeRemoveAll = func(path string) error {
+	worktreeRemoveAll = func(root *os.Root, name string) error {
 		calls++
 		if calls <= failFirst {
-			return fmt.Errorf("rm of %s: Access is denied (simulated)", path)
+			return fmt.Errorf("rm of %s: Access is denied (simulated)", name)
 		}
-		return realRemove(path)
+		return realRemove(root, name)
 	}
 	defer func() { worktreeRemoveAll = realRemove }()
 
@@ -137,8 +137,8 @@ func TestFinalizeClassifiesCleanupFailureSeparatelyFromDelivery(t *testing.T) {
 	restoreDelay := stubRemoveRetryDelay()
 	defer restoreDelay()
 	realRemove := worktreeRemoveAll
-	worktreeRemoveAll = func(path string) error {
-		return fmt.Errorf("rm of %s: Access is denied (simulated permanent lock)", path)
+	worktreeRemoveAll = func(_ *os.Root, name string) error {
+		return fmt.Errorf("rm of %s: Access is denied (simulated permanent lock)", name)
 	}
 	defer func() { worktreeRemoveAll = realRemove }()
 

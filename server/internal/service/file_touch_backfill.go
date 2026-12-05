@@ -255,6 +255,16 @@ func fileTouchBackfillBatch(ctx context.Context, db backfillStore, workspace str
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	var live bool
+	err = tx.QueryRow(ctx, `SELECT t.transcript_purged_at IS NULL
+ FROM agent_task_queue t JOIN issue i ON i.id=t.issue_id
+ WHERE t.id=$1 AND i.workspace_id=$2 FOR SHARE OF t`, run.RunID, workspace).Scan(&live)
+	if err == pgx.ErrNoRows || (err == nil && !live) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO issue_file_touch_backfill(id,workspace_id,run_id,high_water,preview_fingerprint,extractor_version)
  VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6) ON CONFLICT (id) DO NOTHING`, job, workspace, run.RunID, run.HighWater, run.Fingerprint, filetouch.ExtractorVersion)
 	if err != nil {
@@ -294,7 +304,7 @@ func fileTouchBackfillBatch(ctx context.Context, db backfillStore, workspace str
 		if err != nil {
 			return false, err
 		}
-		if err = ProjectFileTouch(ctx, tx, id); err != nil {
+		if err = projectFileTouch(ctx, tx, id); err != nil {
 			return false, err
 		}
 		cursor = id

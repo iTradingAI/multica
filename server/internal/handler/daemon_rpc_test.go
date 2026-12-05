@@ -260,7 +260,7 @@ func buildPATWebSocketIdentityForRPCClaim(t *testing.T, runtimeIDs []string) dae
 	w := httptest.NewRecorder()
 	var identity daemonws.ClientIdentity
 	var ok bool
-	middleware.DaemonAuth(testHandler.Queries, nil, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	middleware.DaemonAuth(testHandler.Queries, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		identity, ok = testHandler.buildDaemonWebSocketIdentity(w, r, runtimeIDs, requestUserID(r))
 	})).ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !ok {

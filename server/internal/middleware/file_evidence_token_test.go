@@ -100,7 +100,7 @@ func TestFileEvidenceCredentialScopeAndCache(t *testing.T) {
 			r.Header.Set("X-Agent-ID", "forged")
 			r.Header.Set("X-Task-ID", "forged")
 			w := httptest.NewRecorder()
-			DaemonAuth(nil, nil, cache, nil)(next).ServeHTTP(w, r)
+			DaemonAuth(nil, nil, cache)(next).ServeHTTP(w, r)
 			if w.Code != tc.status {
 				t.Fatalf("status=%d want=%d", w.Code, tc.status)
 			}
@@ -123,7 +123,7 @@ func TestFileEvidenceCredentialScopeAndCache(t *testing.T) {
 			r := httptest.NewRequest("POST", base+"/messages", nil)
 			r.Header.Set("Authorization", "Bearer "+tc.raw)
 			w := httptest.NewRecorder()
-			DaemonAuth(nil, nil, fresh, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("invalid credential reached handler") })).ServeHTTP(w, r)
+			DaemonAuth(nil, nil, fresh)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("invalid credential reached handler") })).ServeHTTP(w, r)
 			if w.Code != tc.status {
 				t.Fatalf("status=%d want=%d", w.Code, tc.status)
 			}
@@ -137,7 +137,7 @@ func TestFileEvidenceCredentialScopeAndCache(t *testing.T) {
 		r := httptest.NewRequest("POST", base+"/messages", nil)
 		r.Header.Set("Authorization", "Bearer "+expired)
 		w := httptest.NewRecorder()
-		DaemonAuth(nil, nil, cache, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("expired scope reached handler") })).ServeHTTP(w, r)
+		DaemonAuth(nil, nil, cache)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("expired scope reached handler") })).ServeHTTP(w, r)
 		if w.Code != 401 {
 			t.Fatalf("expired status=%d", w.Code)
 		}
@@ -153,7 +153,7 @@ func TestDaemonPATIdentityIsNotMachineEvidence(t *testing.T) {
 	r.Header.Set("X-User-ID", uuid.NewString())
 	r.Header.Set("X-Daemon-ID", uuid.NewString())
 	w := httptest.NewRecorder()
-	DaemonAuth(nil, cache, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	DaemonAuth(nil, cache, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if DaemonUserIDFromContext(r.Context()) != owner || DaemonIDFromContext(r.Context()) != "" || FileEvidenceScopeFromContext(r.Context()) != nil {
 			t.Fatal("PAT self-proof was promoted or owner identity was forged")
 		}
