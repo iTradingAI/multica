@@ -866,6 +866,8 @@
     "patch_body_truncated": "... (corpo truncado)",
     "display_clipped": "... (longo demais para exibir por completo — apenas o início é mostrado)",
     "output_truncated_note": "A saída era longa demais — apenas o início foi mantido.",
+    "output_preview_clipped": "Saída extensa: apenas uma prévia é exibida. Baixe o registro original para ver todo o conteúdo salvo.",
+    "download_output_record": "Baixar registro original",
     "patch_no_content": "(nenhum conteúdo reportado)",
     "patch_summary_more": "{{path}} e mais {{extra}}",
     "status_queued": "Na fila",

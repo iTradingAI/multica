@@ -180,6 +180,10 @@
     "export_svg": "Baixar SVG",
     "export_source": "Baixar .mmd"
   },
+  "large_document": {
+    "notice": "Descrição extensa: prévia somente para leitura. As linhas em branco são recolhidas e apenas um trecho é mostrado. Baixe o original para ler ou editar o texto completo.",
+    "download": "Baixar Markdown original"
+  },
   "table": {
     "reset_widths": "Redefinir larguras",
     "expand": "Expandir tabela",

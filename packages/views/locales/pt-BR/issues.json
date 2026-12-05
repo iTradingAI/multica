@@ -463,6 +463,8 @@
     "close": "Fechar prévia"
   },
   "detail": {
+    "sub_issues_empty": "Nenhuma subtarefa.",
+    "sub_issues_load_failed": "Não foi possível carregar as subtarefas.",
     "metadata_close": "Fechar metadados",
     "metadata_copy": "Copiar metadados",
     "metadata_view": "Ver metadados",
@@ -480,6 +482,9 @@
     "title_placeholder": "Título da tarefa",
     "desc_placeholder": "Adicionar descrição...",
     "current_issue": "Esta tarefa",
+    "sub_issues_show_more_one": "Mostrar mais {{count}}",
+    "sub_issues_show_more_other": "Mostrar mais {{count}}",
+    "sub_issues_show_less": "Recolher",
     "sub_issues_label": "Subtarefas",
     "sub_issue_of": "Subtarefa de",
     "add_sub_issues": "Adicionar subtarefas",
