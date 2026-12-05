@@ -113,24 +113,39 @@ fi
 kill_switch_env="$tmp_dir/.env.kill-switch"
 sed 's/^# FF_LOCAL_SEARCH_INDEX=off$/FF_LOCAL_SEARCH_INDEX=off/' "$tmp_env" >"$kill_switch_env"
 require_env "$(backend_flags "$kill_switch_env")" 'FF_LOCAL_SEARCH_INDEX=off'
-collab_config="$(env -u COLLAB_SECRET -u COLLAB_INTERNAL_URL -u COMPOSE_PROFILES -u FF_ISSUE_DESCRIPTION_LIVE \
-  docker compose --env-file "$collab_env" -f docker-compose.selfhost.yml config --format json)"
-node -e '
-  const config = JSON.parse(process.argv[1]);
-  const backend = config.services.backend.environment;
+check_collab_config() {
+  local env_file=$1
+  local callback_port=$2
+  local collab_config
+  collab_config="$(env -u COLLAB_SECRET -u COLLAB_INTERNAL_URL -u COLLAB_CALLBACK_PORT \
+    -u COMPOSE_PROFILES -u FF_ISSUE_DESCRIPTION_LIVE \
+    docker compose --env-file "$env_file" -f docker-compose.selfhost.yml config --format json)"
+  node -e '
+  const [raw, port] = process.argv.slice(1);
+  const config = JSON.parse(raw);
+  const backend = config.services.backend;
   const collab = config.services.collab;
   if (!collab) throw new Error("COMPOSE_PROFILES=collab did not start the collab service");
   const want = (label, actual, expected) => {
     if (actual !== expected) throw new Error(`${label} = ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
   };
-  want("backend COLLAB_INTERNAL_URL", backend.COLLAB_INTERNAL_URL, "http://collab:8095");
-  want("backend COLLAB_SECRET", backend.COLLAB_SECRET, "collab-secret-from-env");
+  want("backend COLLAB_INTERNAL_URL", backend.environment.COLLAB_INTERNAL_URL, "http://collab:8095");
+  want("backend COLLAB_SECRET", backend.environment.COLLAB_SECRET, "collab-secret-from-env");
   want("collab COLLAB_SECRET", collab.environment.COLLAB_SECRET, "collab-secret-from-env");
-  want("collab MULTICA_API_URL", collab.environment.MULTICA_API_URL, "http://backend:8096");
+  want("backend COLLAB_CALLBACK_ADDR", backend.environment.COLLAB_CALLBACK_ADDR, ":" + port);
+  want("collab MULTICA_API_URL", collab.environment.MULTICA_API_URL, "http://backend:" + port);
   want("collab image", collab.image, "ghcr.io/multica-ai/multica-collab:latest");
-  want("backend FF_ISSUE_DESCRIPTION_LIVE", backend.FF_ISSUE_DESCRIPTION_LIVE, "true");
+  want("backend FF_ISSUE_DESCRIPTION_LIVE", backend.environment.FF_ISSUE_DESCRIPTION_LIVE, "true");
+  if (backend.ports?.some(({ target }) => String(target) === port)) throw new Error("callback port must stay unpublished");
   if (collab.ports && collab.ports.length) throw new Error("collab must not publish a port; editors reach it through the backend");
-' "$collab_config"
+  console.log(`Compose collab callback ${port}: listener and URL agree, callback unpublished`);
+' "$collab_config" "$callback_port"
+}
+check_collab_config "$collab_env" 8096
+custom_collab_env="$tmp_dir/.env.collab-custom"
+cp "$collab_env" "$custom_collab_env"
+printf '\nCOLLAB_CALLBACK_PORT=9001\n' >>"$custom_collab_env"
+check_collab_config "$custom_collab_env" 9001
 
 # The backend environment is an explicit allowlist, so a variable documented in
 # .env.example but missing here silently never reaches the container: the

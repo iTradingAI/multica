@@ -205,7 +205,7 @@ Without `REDIS_URL`, auth rate limits fall back to a bounded in-memory per-IP li
 | `COLLAB_INTERNAL_URL` | backend | empty (Compose derives `http://collab:8095` from `COLLAB_SECRET`) | Where the backend reaches collab; live co-editing is off whenever this or `COLLAB_SECRET` is empty |
 | `COLLAB_CALLBACK_ADDR` | backend | `:8096` | Listen address for the backend's collab load/store callbacks. Keep it off published ports and reverse proxies; the public listener answers those paths with `403` |
 | `COLLAB_MAX_SOCKETS_PER_CLIENT` | backend | `100` | Live-editing WebSockets one client IP may hold open through `/collab`; uses `RATE_LIMIT_TRUSTED_PROXIES` behind a proxy |
-| `MULTICA_API_URL` | collab | required (Compose sets `http://backend:8096`) | Where collab reaches the backend's callback listener |
+| `MULTICA_API_URL` | collab | required (Compose derives the URL from `COLLAB_CALLBACK_PORT`, default `8096`) | Where collab reaches the backend's callback listener |
 | `COLLAB_PORT` | collab | `8095` | Listen port for the collab service |
 | `MULTICA_CDN_DOMAIN` | collab | empty | Must match the CDN domain the backend reports (`CLOUDFRONT_DOMAIN` with S3, or the host of `LOCAL_UPLOAD_BASE_URL` with local uploads; empty when unset) |
 | `COLLAB_MAX_CONNECTIONS_PER_ACTOR` | collab | `100` | Live connections one person or agent may hold across all docs; past the cap, new joins fall back to saving through the API |

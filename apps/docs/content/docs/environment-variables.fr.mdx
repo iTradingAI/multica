@@ -205,7 +205,7 @@ Les [documents de l'espace de travail](/workspace-docs) s'enregistrent d'eux-mê
 | `COLLAB_INTERNAL_URL` | backend | vide (Compose déduit `http://collab:8095` depuis `COLLAB_SECRET`) | Adresse où le backend joint collab ; la co-édition en direct est désactivée dès que cette variable ou `COLLAB_SECRET` est vide |
 | `COLLAB_CALLBACK_ADDR` | backend | `:8096` | Adresse d'écoute des callbacks collab de chargement et d'enregistrement. Gardez-la hors des ports publiés et des proxies inverses ; le port public répond `403` sur ces chemins |
 | `COLLAB_MAX_SOCKETS_PER_CLIENT` | backend | `100` | WebSockets de co-édition qu'une même IP cliente peut ouvrir simultanément sur `/collab` ; utilise `RATE_LIMIT_TRUSTED_PROXIES` derrière un proxy |
-| `MULTICA_API_URL` | collab | requis (Compose définit `http://backend:8096`) | Adresse où collab joint l'écouteur de callbacks du backend |
+| `MULTICA_API_URL` | collab | obligatoire (le Compose déduit l’URL de `COLLAB_CALLBACK_PORT`, port `8096` par défaut) | Adresse où collab joint l'écouteur de callbacks du backend |
 | `COLLAB_PORT` | collab | `8095` | Port d'écoute du service collab |
 | `MULTICA_CDN_DOMAIN` | collab | vide | Doit correspondre au domaine CDN renvoyé par le backend (`CLOUDFRONT_DOMAIN` avec S3, ou l'hôte de `LOCAL_UPLOAD_BASE_URL` en stockage local ; vide sinon) |
 | `COLLAB_MAX_CONNECTIONS_PER_ACTOR` | collab | `100` | Connexions simultanées qu'une personne ou un agent peut maintenir sur l'ensemble des documents ; au-delà, les nouvelles connexions basculent sur l'enregistrement via l'API |

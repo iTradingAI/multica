@@ -205,7 +205,7 @@ MULTICA_PUBLIC_URL=https://api.multica.example.com
 | `COLLAB_INTERNAL_URL` | backend | 空（Compose 在设置 `COLLAB_SECRET` 时推导为 `http://collab:8095`） | 后端访问 collab 的地址；此项或 `COLLAB_SECRET` 任一为空时关闭实时协同编辑 |
 | `COLLAB_CALLBACK_ADDR` | backend | `:8096` | 后端提供给 collab 读取和保存文档的回调监听地址。不要对外暴露端口或经反向代理转发；公网监听端口对这些路径返回 `403` |
 | `COLLAB_MAX_SOCKETS_PER_CLIENT` | backend | `100` | 单个客户端 IP 通过 `/collab` 可同时保持的实时编辑 WebSocket 上限；经代理时遵循 `RATE_LIMIT_TRUSTED_PROXIES` |
-| `MULTICA_API_URL` | collab | 必填（Compose 设为 `http://backend:8096`） | collab 访问后端回调监听器的地址 |
+| `MULTICA_API_URL` | collab | 必填（Compose 根据 `COLLAB_CALLBACK_PORT` 生成 URL，默认端口 `8096`） | collab 访问后端回调监听器的地址 |
 | `COLLAB_PORT` | collab | `8095` | collab 服务监听端口 |
 | `MULTICA_CDN_DOMAIN` | collab | 空 | 须与后端返回的 CDN 域名一致（使用 S3 时为 `CLOUDFRONT_DOMAIN`，使用本地上传时为 `LOCAL_UPLOAD_BASE_URL` 的主机名，未设置则留空） |
 | `COLLAB_MAX_CONNECTIONS_PER_ACTOR` | collab | `100` | 单个人或智能体跨文档可同时保持的实时连接上限；超出后新加入会回退到通过 API 保存 |
