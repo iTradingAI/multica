@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // startWorktreeHolder waits for a live process to take the worktree as its
@@ -120,6 +122,69 @@ func TestRemoveLocalWorktreeDirCleansUpJunctionOnFirstAttempt(t *testing.T) {
 	assertRemovedWorktree(t, repo, worktreePath, "junction-test")
 	if body, err := os.ReadFile(marker); err != nil || string(body) != "{}" {
 		t.Fatalf("junction target was changed: contents %q, error %v", body, err)
+	}
+}
+
+func TestRemoveLocalWorktreeDirAcceptsShortTaskRootPath(t *testing.T) {
+	longDir := t.TempDir()
+	path, err := windows.UTF16PtrFromString(longDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := windows.GetShortPathName(path, nil, 0)
+	if err != nil {
+		t.Fatalf("size of short path for %q: %v", longDir, err)
+	}
+	buf := make([]uint16, size)
+	n, err := windows.GetShortPathName(path, &buf[0], size)
+	if err != nil || n >= size {
+		t.Fatalf("short path for %q: length %d, buffer %d, error %v", longDir, n, size, err)
+	}
+	shortDir := windows.UTF16ToString(buf[:n])
+	if strings.EqualFold(longDir, shortDir) {
+		t.Skip("test volume did not provide an 8.3 path")
+	}
+
+	parent := filepath.Join(shortDir, "task-root")
+	if err := os.Mkdir(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(parent)
+	if err != nil || strings.EqualFold(parent, resolved) {
+		t.Fatalf("expected distinct short and resolved task roots, got %q and %q: %v", parent, resolved, err)
+	}
+	t.Logf("task root short path %q resolves to %q", parent, resolved)
+
+	repo := newTestRepo(t)
+	worktreePath := filepath.Join(parent, localWorktreeDirName)
+	gitRun(t, repo, "worktree", "add", "-b", "short-path-test", worktreePath)
+	if err := removeLocalWorktreeDirOnce(repo, worktreePath, worktreeTestLogger()); err != nil {
+		t.Fatalf("remove worktree through an 8.3 path: %v", err)
+	}
+	assertRemovedWorktree(t, repo, worktreePath, "short-path-test")
+}
+
+func TestRemoveLocalWorktreeDirRejectsJunctionInTaskRootPath(t *testing.T) {
+	repo := newTestRepo(t)
+	target := t.TempDir()
+	junction := filepath.Join(t.TempDir(), "junction")
+	if out, err := exec.Command("cmd", "/d", "/c", "mklink", "/J", junction, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %s: %v", out, err)
+	}
+	for _, subdir := range []string{".", "task-root"} {
+		t.Run(subdir, func(t *testing.T) {
+			outside := filepath.Join(target, subdir, localWorktreeDirName)
+			if err := os.MkdirAll(outside, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(junction, subdir, localWorktreeDirName)
+			if err := removeLocalWorktreeDirOnce(repo, path, worktreeTestLogger()); err == nil {
+				t.Fatal("cleanup accepted a junction in the task root path")
+			}
+			if _, err := os.Lstat(outside); err != nil {
+				t.Fatalf("cleanup touched the junction target: %v", err)
+			}
+		})
 	}
 }
 

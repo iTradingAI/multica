@@ -1147,16 +1147,29 @@ func removeLocalWorktreeDirOnce(gitRoot, worktreePath string, logger *slog.Logge
 	if !filepath.IsAbs(parent) || name != localWorktreeDirName {
 		return fmt.Errorf("invalid task worktree path %q", worktreePath)
 	}
-	resolved, err := filepath.EvalSymlinks(parent)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	// Check each directory entry before traversing it. EvalSymlinks also
+	// expands Windows 8.3 names, so comparing path spellings rejects a
+	// legitimate task root reached through a short name.
+	var dirs []string
+	for dir := parent; ; {
+		dirs = append(dirs, dir)
+		dir = filepath.Dir(dir)
+		if dir == filepath.Dir(dir) {
+			break
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("resolve task root: %w", err)
-	}
-	rel, err := filepath.Rel(parent, resolved)
-	if err != nil || rel != "." || !isPlainDir(parent) {
-		return fmt.Errorf("task root changed before worktree cleanup: %q", parent)
+	for i := len(dirs) - 1; i >= 0; i-- {
+		dir := dirs[i]
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect task root: %w", err)
+		}
+		if info.Mode().Type() != os.ModeDir {
+			return fmt.Errorf("task root changed before worktree cleanup: %q", dir)
+		}
 	}
 	root, err := os.OpenRoot(parent)
 	if err != nil {
