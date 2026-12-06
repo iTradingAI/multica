@@ -54,8 +54,8 @@ func (h *Handler) fileTouchClaim(task db.AgentTaskQueue, runtime db.AgentRuntime
 	return claim
 }
 
-// Only the authenticated machine identity can report execution evidence. PAT,
-// cloud PAT and JWT transcript compatibility does not grant this capability.
+// Only the authenticated machine identity can report execution evidence.
+// PAT and JWT access to transcripts does not grant this capability.
 func (h *Handler) RegisterTaskFileExecution(w http.ResponseWriter, r *http.Request) {
 	task, ws, ok := h.requireDaemonTaskAccessWithWorkspace(w, r, chi.URLParam(r, "taskId"))
 	if !ok {
@@ -87,25 +87,77 @@ func (h *Handler) RegisterTaskFileExecution(w http.ResponseWriter, r *http.Reque
 		writeError(w, 400, "invalid execution resource")
 		return
 	}
-	// INSERT and lease/runtime verification share the statement snapshot. A
-	// retry of the exact evidence is idempotent; an ID collision cannot replace it.
-	tag, err := h.DB.Exec(r.Context(), `INSERT INTO file_touch_execution
- (id,workspace_id,task_id,issue_id,runtime_id,daemon_id,dispatched_at,project_id,cwd,path_platform,selected_resource_id,claim_snapshot)
- SELECT $1,$2,t.id,t.issue_id,t.runtime_id,$3,t.dispatched_at,NULLIF($4,'')::uuid,$5,$6,NULLIF($7,'')::uuid,t.file_claim_snapshot
- FROM agent_task_queue t JOIN agent_runtime rt ON rt.id=t.runtime_id
- WHERE t.id=$8 AND t.status='running' AND rt.daemon_id=$3 AND t.dispatched_at=$9 AND t.file_claim_snapshot=$10::jsonb AND t.issue_id IS NOT NULL
- ON CONFLICT (id) DO NOTHING`, id.String(), ws, daemon, claim.ProjectID, execution.Cwd, execution.Platform, execution.ResourceID, uuidToString(task.ID), task.DispatchedAt, task.FileClaimSnapshot)
+	ctx := r.Context()
+	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
 		writeError(w, 500, "failed to persist execution evidence")
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		writeError(w, 500, "failed to persist execution evidence")
+		return
+	}
+	// Termination and purge update this row. Check eligibility in a fresh
+	// statement after taking the lock, since either may have committed while
+	// this request was waiting.
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT t.id::text FROM agent_task_queue t WHERE t.id=$1 FOR SHARE OF t`, task.ID).Scan(&lockedID)
+	if isNotFound(err) {
+		writeError(w, 409, "execution claim changed")
+		return
+	}
+	if err != nil {
+		writeError(w, 500, "failed to persist execution evidence")
+		return
+	}
+
+	var eligible, inserted bool
+	err = tx.QueryRow(ctx, `WITH eligible AS (
+ SELECT t.id,t.issue_id,t.runtime_id,t.dispatched_at,t.file_claim_snapshot
+ FROM agent_task_queue t JOIN agent_runtime rt ON rt.id=t.runtime_id JOIN issue i ON i.id=t.issue_id
+ WHERE t.id=$8 AND i.workspace_id=$2 AND t.status='running' AND t.transcript_purged_at IS NULL
+   AND rt.daemon_id=$3 AND t.dispatched_at=$9 AND t.file_claim_snapshot=$10::jsonb
+   AND t.issue_id=$11 AND t.runtime_id=$12
+), inserted AS (
+ INSERT INTO file_touch_execution
+ (id,workspace_id,task_id,issue_id,runtime_id,daemon_id,dispatched_at,project_id,cwd,path_platform,selected_resource_id,claim_snapshot)
+ SELECT $1,$2,id,issue_id,runtime_id,$3,dispatched_at,NULLIF($4,'')::uuid,$5,$6,NULLIF($7,'')::uuid,file_claim_snapshot
+ FROM eligible
+ ON CONFLICT (id) DO NOTHING
+ RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM eligible), EXISTS (SELECT 1 FROM inserted)`,
+		id.String(), ws, daemon, claim.ProjectID, execution.Cwd, execution.Platform, execution.ResourceID,
+		lockedID, task.DispatchedAt, task.FileClaimSnapshot, task.IssueID, task.RuntimeID).Scan(&eligible, &inserted)
+	if err != nil {
+		writeError(w, 500, "failed to persist execution evidence")
+		return
+	}
+	if !eligible {
+		writeError(w, 409, "execution claim changed")
+		return
+	}
+	if !inserted {
+		// A new statement sees an identical concurrent INSERT even when
+		// ON CONFLICT waited for it to commit.
 		var same bool
-		err = h.DB.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM file_touch_execution WHERE id=$1 AND workspace_id=$2 AND task_id=$3 AND daemon_id=$4 AND dispatched_at=$5 AND cwd=$6 AND path_platform=$7 AND COALESCE(selected_resource_id::text,'')=$8 AND claim_snapshot=$9::jsonb)`, id.String(), ws, uuidToString(task.ID), daemon, task.DispatchedAt, execution.Cwd, execution.Platform, execution.ResourceID, task.FileClaimSnapshot).Scan(&same)
+		err = tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM file_touch_execution e JOIN agent_runtime rt ON rt.id=e.runtime_id
+ WHERE e.id=$1 AND e.workspace_id=$2 AND e.task_id=$3 AND e.daemon_id=$4 AND rt.daemon_id=$4
+ AND e.dispatched_at=$5 AND e.cwd=$6 AND e.path_platform=$7 AND COALESCE(e.selected_resource_id::text,'')=$8
+ AND e.claim_snapshot=$9::jsonb AND e.issue_id=$10 AND e.runtime_id=$11
+ AND COALESCE(e.project_id::text,'')=$12
+)`, id.String(), ws, lockedID, daemon, task.DispatchedAt, execution.Cwd, execution.Platform,
+			execution.ResourceID, task.FileClaimSnapshot, task.IssueID, task.RuntimeID, claim.ProjectID).Scan(&same)
 		if err != nil || !same {
 			writeError(w, 409, "execution claim changed")
 			return
 		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		writeError(w, 500, "failed to persist execution evidence")
+		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }

@@ -81,10 +81,10 @@ if grep -q '^  collab:' <<<"$config"; then
 fi
 require_config "$config" 'COLLAB_INTERNAL_URL: ""'
 collab_env="$tmp_dir/.env.collab"
-sed 's/^# COLLAB_SECRET=$/COLLAB_SECRET=collab-secret-from-env/;s/^# COMPOSE_PROFILES=collab$/COMPOSE_PROFILES=collab/;s/^# FF_DOCS_V1=true$/FF_DOCS_V1=true/' \
+sed 's/^# COLLAB_SECRET=$/COLLAB_SECRET=collab-secret-from-env/;s/^# COMPOSE_PROFILES=collab$/COMPOSE_PROFILES=collab/;s/^# FF_ISSUE_DESCRIPTION_LIVE=true$/FF_ISSUE_DESCRIPTION_LIVE=true/' \
   "$tmp_env" >"$collab_env"
 # Feature flags reach the backend only when set: an empty FF_ value pins the
-# flag off (Docs stays off, and a kill switch turns its feature off), so a flag
+# flag off (a kill switch then turns its feature off), so a flag
 # left unset must not appear in the container at all.
 backend_flags() {
   local env_file=$1
@@ -113,24 +113,39 @@ fi
 kill_switch_env="$tmp_dir/.env.kill-switch"
 sed 's/^# FF_LOCAL_SEARCH_INDEX=off$/FF_LOCAL_SEARCH_INDEX=off/' "$tmp_env" >"$kill_switch_env"
 require_env "$(backend_flags "$kill_switch_env")" 'FF_LOCAL_SEARCH_INDEX=off'
-collab_config="$(env -u COLLAB_SECRET -u COLLAB_INTERNAL_URL -u COMPOSE_PROFILES -u FF_DOCS_V1 \
-  docker compose --env-file "$collab_env" -f docker-compose.selfhost.yml config --format json)"
-node -e '
-  const config = JSON.parse(process.argv[1]);
-  const backend = config.services.backend.environment;
+check_collab_config() {
+  local env_file=$1
+  local callback_port=$2
+  local collab_config
+  collab_config="$(env -u COLLAB_SECRET -u COLLAB_INTERNAL_URL -u COLLAB_CALLBACK_PORT \
+    -u COMPOSE_PROFILES -u FF_ISSUE_DESCRIPTION_LIVE \
+    docker compose --env-file "$env_file" -f docker-compose.selfhost.yml config --format json)"
+  node -e '
+  const [raw, port] = process.argv.slice(1);
+  const config = JSON.parse(raw);
+  const backend = config.services.backend;
   const collab = config.services.collab;
   if (!collab) throw new Error("COMPOSE_PROFILES=collab did not start the collab service");
   const want = (label, actual, expected) => {
     if (actual !== expected) throw new Error(`${label} = ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
   };
-  want("backend COLLAB_INTERNAL_URL", backend.COLLAB_INTERNAL_URL, "http://collab:8095");
-  want("backend COLLAB_SECRET", backend.COLLAB_SECRET, "collab-secret-from-env");
+  want("backend COLLAB_INTERNAL_URL", backend.environment.COLLAB_INTERNAL_URL, "http://collab:8095");
+  want("backend COLLAB_SECRET", backend.environment.COLLAB_SECRET, "collab-secret-from-env");
   want("collab COLLAB_SECRET", collab.environment.COLLAB_SECRET, "collab-secret-from-env");
-  want("collab MULTICA_API_URL", collab.environment.MULTICA_API_URL, "http://backend:8080");
+  want("backend COLLAB_CALLBACK_ADDR", backend.environment.COLLAB_CALLBACK_ADDR, ":" + port);
+  want("collab MULTICA_API_URL", collab.environment.MULTICA_API_URL, "http://backend:" + port);
   want("collab image", collab.image, "ghcr.io/multica-ai/multica-collab:latest");
-  want("backend FF_DOCS_V1", backend.FF_DOCS_V1, "true");
+  want("backend FF_ISSUE_DESCRIPTION_LIVE", backend.environment.FF_ISSUE_DESCRIPTION_LIVE, "true");
+  if (backend.ports?.some(({ target }) => String(target) === port)) throw new Error("callback port must stay unpublished");
   if (collab.ports && collab.ports.length) throw new Error("collab must not publish a port; editors reach it through the backend");
-' "$collab_config"
+  console.log(`Compose collab callback ${port}: listener and URL agree, callback unpublished`);
+' "$collab_config" "$callback_port"
+}
+check_collab_config "$collab_env" 8096
+custom_collab_env="$tmp_dir/.env.collab-custom"
+cp "$collab_env" "$custom_collab_env"
+printf '\nCOLLAB_CALLBACK_PORT=9001\n' >>"$custom_collab_env"
+check_collab_config "$custom_collab_env" 9001
 
 # The backend environment is an explicit allowlist, so a variable documented in
 # .env.example but missing here silently never reaches the container: the
@@ -206,7 +221,7 @@ server_read_vars="$tmp_dir/server-read-vars"
   LC_ALL=C comm -12 "$documented_vars" "$server_literals"
   grep '^FF_' "$documented_vars" || true
 } | LC_ALL=C sort -u >"$server_read_vars"
-for anchor in DATABASE_URL JWT_SECRET FF_DOCS_V1; do
+for anchor in DATABASE_URL JWT_SECRET FF_ISSUE_DESCRIPTION_LIVE; do
   if ! grep -qx "$anchor" "$server_read_vars"; then
     echo "The server-read scan no longer finds $anchor; this check needs updating."
     exit 1

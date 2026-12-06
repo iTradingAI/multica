@@ -15,9 +15,24 @@ import (
 	"github.com/multica-ai/multica/server/pkg/filetouch"
 )
 
-// ProjectFileTouch is called with the pending row locked. Source identity,
-// event dedupe, projection rows and pending completion commit together.
+// ProjectFileTouch locks the source run before touching its pending row.
 func ProjectFileTouch(ctx context.Context, tx pgx.Tx, messageID string) error {
+	var live bool
+	err := tx.QueryRow(ctx, `SELECT t.transcript_purged_at IS NULL
+ FROM agent_task_queue t JOIN issue_file_touch_pending p ON p.run_id=t.id
+ WHERE p.source_message_id=$1 FOR SHARE OF t`, messageID).Scan(&live)
+	if err == pgx.ErrNoRows || (err == nil && !live) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return projectFileTouch(ctx, tx, messageID)
+}
+
+// The run must already be locked. Source identity, event dedupe, projection
+// rows and pending completion commit together.
+func projectFileTouch(ctx context.Context, tx pgx.Tx, messageID string) error {
 	var source, workspace, issue, run, executionID, callID, sourceID, tool string
 	var inputJSON, proofJSON, claimJSON []byte
 	var execution filetouch.Execution
@@ -156,7 +171,26 @@ func ProjectPendingFileTouches(ctx context.Context, starter interface {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT source_message_id::text FROM issue_file_touch_pending WHERE NOT completed ORDER BY source_message_id LIMIT 200 FOR UPDATE SKIP LOCKED`)
+	// Acquire the entire batch's task locks before taking any pending locks.
+	// Stable ordering also keeps overlapping batches consistent.
+	rows, err := tx.Query(ctx, `SELECT t.id FROM agent_task_queue t
+ WHERE t.transcript_purged_at IS NULL AND t.id IN (
+   SELECT p.run_id FROM issue_file_touch_pending p
+   JOIN agent_task_queue candidate ON candidate.id=p.run_id
+   WHERE NOT p.completed AND candidate.transcript_purged_at IS NULL
+   ORDER BY p.source_message_id LIMIT 200
+ )
+ ORDER BY t.id FOR SHARE OF t SKIP LOCKED`)
+	if err != nil {
+		return 0, err
+	}
+	runs, err := pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
+	if err != nil || len(runs) == 0 {
+		return 0, err
+	}
+	rows, err = tx.Query(ctx, `SELECT source_message_id::text FROM issue_file_touch_pending
+ WHERE NOT completed AND run_id=ANY($1::uuid[])
+ ORDER BY source_message_id LIMIT 200 FOR UPDATE SKIP LOCKED`, runs)
 	if err != nil {
 		return 0, err
 	}
@@ -175,7 +209,7 @@ func ProjectPendingFileTouches(ctx context.Context, starter interface {
 		return 0, err
 	}
 	for _, id := range ids {
-		if err = ProjectFileTouch(ctx, tx, id); err != nil {
+		if err = projectFileTouch(ctx, tx, id); err != nil {
 			return 0, err
 		}
 	}
