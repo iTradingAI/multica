@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/multica-ai/multica/server/internal/util"
 )
 
 // Local worktree mode gives every task on a local_directory resource its own
@@ -355,9 +357,9 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 		return nil, fmt.Errorf("execenv: %q is not inside its repository root %q", localPath, gitRoot)
 	}
 
-	envRoot, err := filepath.EvalSymlinks(params.EnvRoot)
+	envRoot, err := util.ResolveSymlinks(params.EnvRoot)
 	if err != nil {
-		return nil, fmt.Errorf("execenv: resolve task root: %w", err)
+		return nil, fmt.Errorf("execenv: resolve task root %q: %w", params.EnvRoot, err)
 	}
 	worktreePath := filepath.Join(envRoot, localWorktreeDirName)
 
