@@ -318,6 +318,25 @@ func TestPrepareLocalWorktreeSubdirectory(t *testing.T) {
 	}
 }
 
+func TestPrepareLocalWorktreeReportsMissingEnvRoot(t *testing.T) {
+	t.Parallel()
+	repo := newTestRepo(t)
+	envRoot := filepath.Join(t.TempDir(), "missing-env-root")
+
+	_, err := PrepareLocalWorktree(LocalWorktreeParams{
+		LocalPath: repo,
+		EnvRoot:   envRoot,
+		TaskID:    "task-1",
+	}, worktreeTestLogger())
+	if err == nil {
+		t.Fatal("expected an error for a missing env root")
+	}
+	want := fmt.Sprintf("resolve task root %q", envRoot)
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("PrepareLocalWorktree error = %v, want it to contain %q", err, want)
+	}
+}
+
 // Worktree mode is opt-in per resource, so a non-git directory means the user
 // configured something that cannot work. Fail with an actionable message rather
 // than silently running in-place, which would leave them wondering why their
