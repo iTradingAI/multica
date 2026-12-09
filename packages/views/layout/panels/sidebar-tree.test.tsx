@@ -7,7 +7,8 @@ import { buildIssueStatusCatalog } from "@multica/core/issue-statuses/queries";
 import { issueKeys } from "@multica/core/issues/queries";
 import type { SidebarIssuesRequest } from "@multica/core/issues/sidebar-list";
 import { issueUnreadOptions } from "@multica/core/issues/unread";
-import type { AgentTask, Issue, IssueUnread } from "@multica/core/types";
+import { workspaceWakeupSummariesOptions } from "@multica/core/issues/wakeups";
+import type { AgentTask, Issue, IssueUnread, IssueWakeupSummaryRow } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
 import { IssueContextMenuProvider } from "../../issues/actions";
 import { SidebarIssueList, TreeRow } from "./sidebar-tree";
@@ -60,6 +61,9 @@ vi.mock("../../navigation", () => ({
   ),
 }));
 vi.mock("../../issues/components/status-icon", () => ({ StatusIcon: () => <span /> }));
+vi.mock("../../common/use-viewing-timezone", () => ({
+  useViewingTimezone: () => "UTC",
+}));
 vi.mock("@multica/core/workspace/hooks", () => ({
   useActorName: () => ({ getActorName: () => "Lambda" }),
 }));
@@ -87,12 +91,14 @@ function renderList({
   params = PARAMS,
   tasks = [],
   unread = [],
+  wakeups = [],
   onCollapse = vi.fn(),
 }: {
   total?: number;
   params?: SidebarIssuesRequest | null;
   tasks?: Partial<AgentTask>[];
   unread?: IssueUnread[];
+  wakeups?: Partial<IssueWakeupSummaryRow>[];
   onCollapse?: () => void;
 } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
@@ -102,6 +108,7 @@ function renderList({
   }
   qc.setQueryData(agentTaskSnapshotOptions("ws-1").queryKey, tasks as AgentTask[]);
   qc.setQueryData(issueUnreadOptions("ws-1").queryKey, unread);
+  qc.setQueryData(workspaceWakeupSummariesOptions("ws-1").queryKey, wakeups as IssueWakeupSummaryRow[]);
   renderWithI18n(
     <QueryClientProvider client={qc}>
       <IssueContextMenuProvider variant="sidebar">
@@ -116,7 +123,7 @@ function renderList({
       </IssueContextMenuProvider>
     </QueryClientProvider>,
   );
-  return { onCollapse };
+  return { onCollapse, qc };
 }
 
 const rows = () => screen.getAllByRole("link");
@@ -165,8 +172,14 @@ describe("SidebarIssueList", () => {
     expect(screen.getByText("No issues")).toBeInTheDocument();
   });
 
-  it("marks issues an agent is working on or queued for", () => {
+  it("shows working or queued in preference to an active one-shot wakeup", () => {
     renderList({
+      wakeups: ["issue-1", "issue-3"].map((issueId) => ({
+        id: `w-${issueId}`,
+        issue_id: issueId,
+        mode: "once",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      })),
       tasks: [
         { id: "t1", issue_id: "issue-1", agent_id: "a1", status: "running" },
         { id: "t2", issue_id: "issue-3", agent_id: "a2", status: "queued" },
@@ -175,10 +188,112 @@ describe("SidebarIssueList", () => {
     const working = screen.getByRole("link", { name: /^Issue 1/ });
     expect(working).toHaveTextContent("Working");
     expect(working.querySelector(".shimmer-text")).not.toBeNull();
+    expect(working.querySelector("[role=img]")).toBeNull();
     const queued = screen.getByRole("link", { name: /^Issue 3/ });
     expect(queued).toHaveTextContent("Queued");
     expect(queued.querySelector(".shimmer-text")).toBeNull();
+    expect(queued.querySelector("[role=img]")).toBeNull();
     expect(screen.getByRole("link", { name: "Issue 2" }).querySelector("[data-testid=agents]")).toBeNull();
+  });
+
+  it("shows a waiting badge instead of the unread dot during an active one-shot wakeup", () => {
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const past = new Date(Date.now() - 60 * 1000).toISOString();
+    renderList({
+      total: 3,
+      unread: [
+        { issue_id: "issue-1", outcome: "completed", agent_id: "a1", task_id: "t1", created_at: past, comment_id: null },
+        { issue_id: "issue-3", outcome: "completed", agent_id: "a1", task_id: "t3", created_at: past, comment_id: null },
+      ],
+      wakeups: [
+        {
+          id: "w-1",
+          issue_id: "issue-1",
+          agent_id: "a1",
+          agent_name: "Agent A",
+          kind: "event",
+          mode: "once",
+          event_types: [],
+          expires_at: future,
+          condition: { type: "pull_request", event: "checks_finished" },
+          active_count: 1,
+          event_count: 1,
+        },
+        {
+          id: "w-3",
+          issue_id: "issue-3",
+          agent_id: "a1",
+          agent_name: "Agent A",
+          kind: "event",
+          mode: "continuous",
+          event_types: ["comment.created"],
+          expires_at: future,
+          active_count: 1,
+          event_count: 1,
+        },
+      ],
+    });
+
+    // issue-1 has an unexpired one-shot wakeup: shows waiting badge, hides unread dot & bright title.
+    const waitingRow = screen.getByRole("link", { name: /Issue 1/ });
+    expect(waitingRow.querySelector(".bg-brand")).toBeNull();
+    expect(waitingRow.querySelector("span.text-foreground")).toBeNull();
+    expect(waitingRow.querySelector("[role=img]")).not.toBeNull();
+
+    // issue-3 only has a continuous listener wakeup: keeps normal unread dot.
+    const unreadRow = screen.getByRole("link", { name: /Issue 3/ });
+    expect(unreadRow.querySelector(".bg-brand")).not.toBeNull();
+  });
+
+  it("reschedules the automatic expiry when a wakeup is extended", async () => {
+    vi.useFakeTimers();
+    try {
+      const expiresSoon = new Date(Date.now() + 5_000).toISOString();
+      const past = new Date(Date.now() - 60 * 1000).toISOString();
+      const { qc } = renderList({
+        total: 1,
+        unread: [{ issue_id: "issue-1", outcome: "completed", agent_id: "a1", task_id: "t1", created_at: past, comment_id: null }],
+        wakeups: [
+          {
+            id: "w-exp",
+            issue_id: "issue-1",
+            agent_id: "a1",
+            agent_name: "Agent A",
+            kind: "event",
+            mode: "once",
+            event_types: [],
+            expires_at: expiresSoon,
+            condition: { type: "pull_request", event: "checks_finished" },
+            active_count: 1,
+            event_count: 1,
+          },
+        ],
+      });
+
+      const row = screen.getByRole("link", { name: /Issue 1/ });
+      expect(row.querySelector(".bg-brand")).toBeNull();
+
+      const options = workspaceWakeupSummariesOptions("ws-1");
+      const extendedExpiry = new Date(Date.now() + 10_000).toISOString();
+      await act(async () => {
+        qc.setQueryData(options.queryKey, (rows) =>
+          rows?.map((wakeup) => ({ ...wakeup, expires_at: extendedExpiry })),
+        );
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      act(() => {
+        vi.advanceTimersByTime(5_100);
+      });
+      expect(row.querySelector("[role=img]")).not.toBeNull();
+      expect(row.querySelector(".bg-brand")).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(row.querySelector(".bg-brand")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("collapses the row from the keyboard", () => {

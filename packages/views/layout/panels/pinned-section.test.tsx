@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { agentTaskSnapshotOptions } from "@multica/core/agents";
 import { ApiError } from "@multica/core/api";
 import { buildIssueStatusCatalog } from "@multica/core/issue-statuses/queries";
-import type { PinnedItem } from "@multica/core/types";
+import type { AgentTask, IssueUnread, IssueWakeupSummaryRow, PinnedItem } from "@multica/core/types";
 import { useSidebarTreeStore } from "@multica/core/issues/stores/sidebar-tree-store";
 import { renderWithI18n } from "../../test/i18n";
 import { IssueContextMenuProvider } from "../../issues/actions";
@@ -19,12 +20,24 @@ vi.mock("../../issues/actions/use-issue-actions", () => ({ useIssueActions: () =
 
 const state = vi.hoisted(() => ({
   pins: [] as PinnedItem[],
+  wakeups: [] as IssueWakeupSummaryRow[],
+  tasks: [] as Partial<AgentTask>[],
+  unread: [] as IssueUnread[],
   detail: { isPending: false, isError: false, data: null as unknown, error: null as unknown },
   deletePin: vi.fn(),
 }));
 
 vi.mock("@multica/core/issue-statuses/hooks", () => ({
   useIssueStatuses: () => buildIssueStatusCatalog([]),
+}));
+vi.mock("../../common/use-viewing-timezone", () => ({
+  useViewingTimezone: () => "UTC",
+}));
+vi.mock("@multica/core/workspace/hooks", () => ({
+  useActorName: () => ({ getActorName: () => "Lambda" }),
+}));
+vi.mock("../../agents/components/agent-avatar-stack", () => ({
+  AgentAvatarStack: () => <span />,
 }));
 vi.mock("../../navigation", () => ({
   AppLink: ({ children, href, ...props }: { children: ReactNode; href: string } & React.ComponentProps<"a">) => (
@@ -53,8 +66,14 @@ vi.mock("@multica/core/issue-views/queries", () => ({
 }));
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
-  useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => {
+  useQuery: ({ queryKey, select }: {
+    queryKey: readonly unknown[];
+    select?: (data: unknown) => unknown;
+  }) => {
     if (queryKey[0] === "pins") return { data: state.pins };
+    if (queryKey[0] === agentTaskSnapshotOptions("ws-1").queryKey[0]) return { data: select?.(state.tasks) };
+    if (queryKey[0] === "issue-wakeup-summaries") return { data: select ? select(state.wakeups) : state.wakeups };
+    if (queryKey[0] === "issue-unread") return { data: select ? select(state.unread) : state.unread };
     if (queryKey[0] === "issue" || queryKey[0] === "project") return state.detail;
     return { isPending: true, isError: false, data: undefined, error: null };
   },
@@ -83,6 +102,9 @@ function Harness({ pathname, currentIssueId = null }: { pathname: string; curren
 
 beforeEach(() => {
   state.pins = [pin(1)];
+  state.wakeups = [];
+  state.tasks = [];
+  state.unread = [];
   state.detail = { isPending: false, isError: false, data: null, error: null };
   state.deletePin.mockReset();
   activePinnedRoute = false;
@@ -115,6 +137,69 @@ describe("PinnedSection", () => {
     expect(row).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText("MUL-123 Keep this pin")).toBeNull();
     expect(activePinnedRoute).toBe(true);
+  });
+
+  it("prioritizes active work and a one-shot wakeup before a pinned issue's unread dot", () => {
+    vi.useFakeTimers();
+    try {
+      state.detail = {
+        isPending: false,
+        isError: false,
+        data: { identifier: "MUL-123", title: "Pinned issue", status: "todo" },
+        error: null,
+      };
+      state.wakeups = [{
+        id: "w-1",
+        issue_id: "issue-1",
+        agent_id: "a1",
+        agent_name: "Agent A",
+        kind: "event",
+        mode: "once",
+        event_types: [],
+        filter_task_id: null,
+        interval_seconds: null,
+        cron_expression: null,
+        timezone: "UTC",
+        next_fire_at: null,
+        expires_at: new Date(Date.now() + 5_000).toISOString(),
+        condition: { type: "pull_request", event: "checks_finished" },
+        active_count: 1,
+        event_count: 1,
+      }];
+      state.unread = [{
+        issue_id: "issue-1",
+        outcome: "completed",
+        agent_id: "a1",
+        task_id: "task-1",
+        created_at: new Date(Date.now() - 60_000).toISOString(),
+        comment_id: null,
+      }];
+      const { rerender } = renderWithI18n(<Harness pathname="/acme/issues" />);
+      const row = screen.getByRole("link", { name: /Pinned issue/ });
+      expect(row.querySelector("[role=img]")).not.toBeNull();
+
+      state.tasks = [{ id: "t-1", issue_id: "issue-1", agent_id: "a1", status: "running" }];
+      rerender(<Harness pathname="/acme/issues" />);
+      expect(row).toHaveTextContent("Working");
+      expect(row.querySelector("[role=img]")).toBeNull();
+
+      state.tasks = [{ ...state.tasks[0], status: "queued" }];
+      rerender(<Harness pathname="/acme/issues" />);
+      expect(row).toHaveTextContent("Queued");
+      expect(row.querySelector("[role=img]")).toBeNull();
+
+      state.tasks = [];
+      rerender(<Harness pathname="/acme/issues" />);
+      expect(row.querySelector("[role=img]")).not.toBeNull();
+      expect(row.querySelector(".bg-brand")).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(5_100);
+      });
+      expect(row.querySelector(".bg-brand")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens the sidebar issue menu when a pinned issue is right-clicked", async () => {

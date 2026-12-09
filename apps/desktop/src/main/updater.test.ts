@@ -373,7 +373,7 @@ describe("setupAutoUpdater", () => {
         updateInfo: { version: "0.4.27" },
         isUpdateAvailable: true,
       });
-      setupAutoUpdater(() => []);
+      const controller = setupAutoUpdater(() => []);
 
       await expect(invokeIpc("updater:check")).resolves.toMatchObject({
         ok: true,
@@ -392,6 +392,12 @@ describe("setupAutoUpdater", () => {
       await invokeIpc("updater:install");
 
       expect(ctx.openExternal).toHaveBeenCalledWith(
+        "https://github.com/iTradingAI/multica/releases/download/v0.4.27/multica-desktop-0.4.27-mac-x64.dmg",
+      );
+      ctx.openExternal.mockClear();
+      await controller.installUpdate();
+
+      expect(ctx.openExternal).toHaveBeenCalledExactlyOnceWith(
         "https://github.com/iTradingAI/multica/releases/download/v0.4.27/multica-desktop-0.4.27-mac-x64.dmg",
       );
       expect(ctx.quitAndInstall).not.toHaveBeenCalled();

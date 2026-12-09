@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func TestIssueDeletionPermissions(t *testing.T) {
@@ -102,4 +104,48 @@ func TestIssueDeletionBatchRejectsBeforeCancellingRuns(t *testing.T) {
 	req = newRequest(http.MethodPost, "/api/issues/batch-delete", map[string]any{"issue_ids": []string{owned}})
 	req.Header.Set("X-Workspace-ID", ws)
 	testutil.Call(t, testHandler.BatchDeleteIssues, req).Want(http.StatusOK)
+}
+
+func TestIssueDeletionCursorIsWorkspaceScoped(t *testing.T) {
+	targetWS := dbfx.Workspace(t, "Cursor target", "cursor-"+uuid.NewString())
+	neighborWS := dbfx.Workspace(t, "Cursor neighbor", "cursor-"+uuid.NewString())
+	dbfx.Member(t, targetWS, testUserID, "owner")
+	dbfx.Member(t, neighborWS, testUserID, "owner")
+	target := dbfx.Issue(t, "Cursor target", testutil.Cols{"workspace_id": targetWS})
+	neighbor := dbfx.Issue(t, "Cursor neighbor", testutil.Cols{"workspace_id": neighborWS})
+	targetComment, neighborComment := uuid.NewString(), uuid.NewString()
+	for _, fixture := range []struct{ issue, workspace, comment string }{
+		{target, targetWS, targetComment}, {neighbor, neighborWS, neighborComment},
+	} {
+		dbfx.Exec(t, "INSERT INTO issue_notify_cursor (issue_id, workspace_id, last_settled_comment_id) VALUES ($1, $2, $3)",
+			fixture.issue, fixture.workspace, fixture.comment)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), "DELETE FROM issue_notify_cursor WHERE issue_id IN ($1, $2)", target, neighbor)
+	})
+	assertCursor := func(issue, workspace, wantComment string) {
+		t.Helper()
+		var got string
+		dbfx.QueryRow(t, "SELECT last_settled_comment_id FROM issue_notify_cursor WHERE issue_id = $1 AND workspace_id = $2",
+			issue, workspace).Scan(&got)
+		if got != wantComment {
+			t.Fatalf("settled cursor = %q, want %q", got, wantComment)
+		}
+	}
+
+	if err := testHandler.Queries.DeleteIssue(t.Context(), db.DeleteIssueParams{ID: parseUUID(target), WorkspaceID: parseUUID(neighborWS)}); err != nil {
+		t.Fatalf("wrong workspace query: %v", err)
+	}
+	req := withURLParam(newRequest(http.MethodDelete, "/api/issues/"+target, nil), "id", target)
+	req.Header.Set("X-Workspace-ID", neighborWS)
+	testutil.Call(t, testHandler.DeleteIssue, req).Want(http.StatusNotFound)
+	assertCursor(target, targetWS, targetComment)
+
+	req = withURLParam(newRequest(http.MethodDelete, "/api/issues/"+target, nil), "id", target)
+	req.Header.Set("X-Workspace-ID", targetWS)
+	testutil.Call(t, testHandler.DeleteIssue, req).Want(http.StatusNoContent)
+	if count := dbfx.Count(t, "SELECT count(*) FROM issue_notify_cursor WHERE issue_id = $1", target); count != 0 {
+		t.Fatalf("target issue cursors = %d, want 0", count)
+	}
+	assertCursor(neighbor, neighborWS, neighborComment)
 }
