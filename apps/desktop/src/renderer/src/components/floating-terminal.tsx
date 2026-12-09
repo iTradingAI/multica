@@ -190,7 +190,7 @@ function TerminalPanel({
       className={cn(
         // z-40 keeps the panel above tab content but below window-level
         // takeovers (WindowOverlay), which are meant to own the window.
-        "absolute z-40 flex-col overflow-hidden rounded-xl bg-surface text-surface-foreground ring-1 ring-surface-border shadow-[var(--floating-shadow)]",
+        "absolute z-40 flex-col overflow-hidden rounded-xl bg-surface text-surface-foreground ring-1 ring-surface-border shadow-floating",
         visible ? "flex" : "hidden",
         isDragging && "cursor-grabbing",
       )}
@@ -463,7 +463,7 @@ function RemoteTerminalView({
           data-slot="floating-terminal-remote-status"
           className="flex shrink-0 items-center gap-1.5 border-t border-surface-border px-2 py-1 text-[11px] text-muted-foreground"
         >
-          <Loader2 aria-hidden className="size-3 animate-spin" />
+          <Loader2 aria-hidden className="size-3 animate-spin motion-reduce:animate-none" />
           {t(($) => $.desktop.terminal.connecting, { machine: label })}
         </p>
       )}
