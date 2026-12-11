@@ -134,6 +134,7 @@ func checkReleaseDDL(ctx context.Context, conn *pgxpool.Conn, version string) (s
 
 // Verified transaction-safe up migrations from the frozen upstream batch.
 var atomicReleaseMigrations = map[string]bool{
+	"799_comment_pinned_at":                   true,
 	"676_runtime_profile_add_amp":             true,
 	"677_inbox_item_snoozed_until":            true,
 	"678_project_archive":                     true,

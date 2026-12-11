@@ -585,6 +585,7 @@ func TestDeleteWorkspace_PreservesOtherWorkspaceData(t *testing.T) {
 	const neighborSlug = "handler-tests-delete-tenant-neighbor"
 	const targetMediaKey = "workspace-delete-tenant-target-media"
 	const neighborMediaKey = "workspace-delete-tenant-neighbor-media"
+	const cursorComment = "00000000-0000-4000-8000-000000000615"
 
 	_, _ = testPool.Exec(ctx, `DELETE FROM channel_media_pending_object WHERE storage_key IN ($1, $2)`, targetMediaKey, neighborMediaKey)
 	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug IN ($1, $2)`, targetSlug, neighborSlug)
@@ -602,6 +603,7 @@ RETURNING id
 `, neighborSlug).Scan(&neighborWorkspaceID)
 	t.Cleanup(func() {
 		for _, workspaceID := range []string{targetWorkspaceID, neighborWorkspaceID} {
+			_, _ = testPool.Exec(context.Background(), "DELETE FROM issue_notify_cursor WHERE workspace_id = $1", workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM daemon_registration_identity WHERE workspace_id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly_dirty WHERE workspace_id = $1`, workspaceID)
@@ -634,6 +636,8 @@ INSERT INTO issue (workspace_id, title, creator_type, creator_id)
 VALUES ($1, 'Workspace delete tenant isolation', 'member', $2)
 RETURNING id
 `, fixture.workspaceID, testUserID).Scan(&fixture.issueID)
+		dbfx.Exec(t, "INSERT INTO issue_notify_cursor (issue_id, workspace_id, pending_since, pending_comment_id) VALUES ($1, $2, $3, $4)",
+			fixture.issueID, fixture.workspaceID, time.Unix(600, 0), cursorComment)
 		dbfx.Exec(t, `
 INSERT INTO comment (issue_id, workspace_id, author_type, author_id, content)
 VALUES ($1, $2, 'member', $3, 'Workspace delete tenant isolation')
@@ -695,6 +699,17 @@ WHERE storage_key = $1
 `, neighborMediaKey).Scan(&neighborMediaState)
 	if neighborMediaState != "pending" {
 		t.Fatalf("neighbor media state = %q, want pending", neighborMediaState)
+	}
+
+	if count := dbfx.Count(t, "SELECT count(*) FROM issue_notify_cursor WHERE workspace_id = $1", targetWorkspaceID); count != 0 {
+		t.Fatalf("target workspace cursors = %d, want 0", count)
+	}
+	var neighborComment string
+	var neighborPendingSince time.Time
+	dbfx.QueryRow(t, "SELECT pending_comment_id, pending_since FROM issue_notify_cursor WHERE workspace_id = $1 AND issue_id = $2",
+		neighborWorkspaceID, fixtures[1].issueID).Scan(&neighborComment, &neighborPendingSince)
+	if neighborComment != cursorComment || !neighborPendingSince.Equal(time.Unix(600, 0)) {
+		t.Fatalf("neighbor cursor changed: comment=%s pending_since=%s", neighborComment, neighborPendingSince)
 	}
 }
 
@@ -1727,7 +1742,7 @@ func TestListWorkspacesTaskCredentialSeesOnlyBoundWorkspace(t *testing.T) {
 	}
 
 	// The CLI lists workspaces without a workspace selector.
-	asAgent := middleware.Auth(testHandler.Queries, nil,nil)(http.HandlerFunc(testHandler.ListWorkspaces))
+	asAgent := middleware.Auth(testHandler.Queries, nil, nil)(http.HandlerFunc(testHandler.ListWorkspaces))
 	req := testutil.WithHeaders(testutil.JSONRequest(http.MethodGet, "/api/workspaces", nil), "Authorization", "Bearer "+token)
 	var agent []WorkspaceResponse
 	testutil.Call(t, asAgent.ServeHTTP, req).Want(http.StatusOK).JSON(&agent)

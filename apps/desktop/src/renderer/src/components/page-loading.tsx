@@ -10,7 +10,7 @@ export function PageLoading() {
       aria-label={t(($) => $.loading)}
       className="flex flex-1 items-center justify-center"
     >
-      <MulticaIcon className="size-6 animate-pulse" />
+      <MulticaIcon className="size-6 animate-pulse motion-reduce:animate-none" />
     </div>
   );
 }
