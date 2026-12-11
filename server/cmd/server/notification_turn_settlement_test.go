@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/inbox"
@@ -109,10 +110,15 @@ func countInboxRowsByType(t *testing.T, recipientID, issueID, notifType string) 
 
 func newTurnTestBus(t *testing.T) *events.Bus {
 	t.Helper()
+	return newTurnTestBusWithPool(t, testPool)
+}
+
+func newTurnTestBusWithPool(t *testing.T, pool *pgxpool.Pool) *events.Bus {
+	t.Helper()
 	bus := events.New()
-	registerSubscriberListeners(bus, testPool)
-	registerNotificationListeners(bus, testPool)
-	registerIssueUnreadListeners(bus, db.New(testPool))
+	registerSubscriberListeners(bus, pool)
+	registerNotificationListeners(bus, pool)
+	registerIssueUnreadListeners(bus, db.New(pool))
 	return bus
 }
 

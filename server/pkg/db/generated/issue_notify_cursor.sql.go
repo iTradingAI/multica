@@ -280,6 +280,37 @@ func (q *Queries) LockIssueNotifyCursor(ctx context.Context, issueID pgtype.UUID
 	return err
 }
 
+const lockIssueNotifyIssue = `-- name: LockIssueNotifyIssue :one
+SELECT id FROM issue
+WHERE id = $1 AND workspace_id = $2
+FOR KEY SHARE
+`
+
+type LockIssueNotifyIssueParams struct {
+	IssueID     pgtype.UUID `json:"issue_id"`
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+}
+
+func (q *Queries) LockIssueNotifyIssue(ctx context.Context, arg LockIssueNotifyIssueParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockIssueNotifyIssue, arg.IssueID, arg.WorkspaceID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const lockIssueNotifyWorkspace = `-- name: LockIssueNotifyWorkspace :one
+SELECT id FROM workspace
+WHERE id = $1
+FOR KEY SHARE
+`
+
+func (q *Queries) LockIssueNotifyWorkspace(ctx context.Context, workspaceID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockIssueNotifyWorkspace, workspaceID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const markIssueCommentSettled = `-- name: MarkIssueCommentSettled :exec
 INSERT INTO issue_notify_cursor (issue_id, workspace_id, last_settled_comment_id, settled_at, pending_since, pending_comment_id, updated_at)
 VALUES ($1, $2, $3, now(), NULL, NULL, now())

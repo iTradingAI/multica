@@ -4,6 +4,16 @@
 -- twice (MUL-10815).
 SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('issue_id')::uuid::text || ':issue_notify_settle', 0));
 
+-- name: LockIssueNotifyWorkspace :one
+SELECT id FROM workspace
+WHERE id = @workspace_id
+FOR KEY SHARE;
+
+-- name: LockIssueNotifyIssue :one
+SELECT id FROM issue
+WHERE id = @issue_id AND workspace_id = @workspace_id
+FOR KEY SHARE;
+
 -- name: GetIssueNotifyCursor :one
 SELECT * FROM issue_notify_cursor
 WHERE issue_id = @issue_id;

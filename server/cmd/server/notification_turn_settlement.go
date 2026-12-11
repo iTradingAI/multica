@@ -42,17 +42,34 @@ func isSquadResult(details []byte) bool {
 	return d[inbox.SquadResultDetail] == "true"
 }
 
-func withIssueNotifyLock(ctx context.Context, pool *pgxpool.Pool, queries *db.Queries, issueID pgtype.UUID, fn func(q *db.Queries) error) error {
+func withIssueNotifyLock(ctx context.Context, pool *pgxpool.Pool, queries *db.Queries, workspaceID, issueID pgtype.UUID, fn func(q *db.Queries) error) error {
 	if pool == nil {
-		return fn(queries)
+		return errors.New("turn settlement: database pool is required")
 	}
-	tx, err := pool.Begin(ctx)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	qtx := queries.WithTx(tx)
 	if err := qtx.LockIssueNotifyCursor(ctx, issueID); err != nil {
+		return err
+	}
+	// Match teardown's parent lock order and hold both rows until the
+	// cursor write commits. A delete that wins either lock leaves no row
+	// for the locking read, so the whole cursor operation is skipped.
+	if _, err := qtx.LockIssueNotifyWorkspace(ctx, workspaceID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if _, err := qtx.LockIssueNotifyIssue(ctx, db.LockIssueNotifyIssueParams{
+		IssueID: issueID, WorkspaceID: workspaceID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 		return err
 	}
 	if err := fn(qtx); err != nil {
@@ -74,7 +91,7 @@ func recordPendingAgentComment(ctx context.Context, pool *pgxpool.Pool, queries 
 	if err != nil {
 		return
 	}
-	if err := withIssueNotifyLock(ctx, pool, queries, issueUUID, func(q *db.Queries) error {
+	if err := withIssueNotifyLock(ctx, pool, queries, wsUUID, issueUUID, func(q *db.Queries) error {
 		return q.RecordPendingAgentComment(ctx, db.RecordPendingAgentCommentParams{
 			IssueID:     issueUUID,
 			WorkspaceID: wsUUID,
@@ -99,7 +116,7 @@ func markIssueCommentSettled(ctx context.Context, pool *pgxpool.Pool, queries *d
 	if err != nil {
 		return
 	}
-	if err := withIssueNotifyLock(ctx, pool, queries, issueUUID, func(q *db.Queries) error {
+	if err := withIssueNotifyLock(ctx, pool, queries, wsUUID, issueUUID, func(q *db.Queries) error {
 		return q.MarkIssueCommentSettled(ctx, db.MarkIssueCommentSettledParams{
 			IssueID:     issueUUID,
 			WorkspaceID: wsUUID,
@@ -172,7 +189,7 @@ func trySettleIssueTurn(
 		excludeTaskID = completedTask.ID
 	}
 
-	if err := withIssueNotifyLock(ctx, pool, queries, issueID, func(q *db.Queries) error {
+	if err := withIssueNotifyLock(ctx, pool, queries, wsUUID, issueID, func(q *db.Queries) error {
 		if !forceOverdue {
 			active, activeErr := q.IssueHasActiveWork(ctx, db.IssueHasActiveWorkParams{
 				IssueID:       issueID,
