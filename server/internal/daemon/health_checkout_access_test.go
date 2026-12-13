@@ -252,3 +252,24 @@ func TestRepoCheckoutHandler_AuthorizesBeforeCacheAndPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestRepoCheckoutHandler_DaemonCredentialsAreNotTaskCredentials(t *testing.T) {
+	d := newTestDaemonForHealth(t, "http://127.0.0.1")
+	for _, credential := range []string{"mul_fixture_workspace_pat", "mdt_fe_fixture_evidence"} {
+		for _, reference := range []bool{false, true} {
+			data, err := json.Marshal(repoCheckoutRequest{
+				WorkspaceID: "ws-1", TaskID: "task-1", Reference: reference,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/repo/checkout", bytes.NewReader(data))
+			req.Header.Set("Authorization", "Bearer "+credential)
+			rec := httptest.NewRecorder()
+			d.repoCheckoutHandler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("reference=%t: daemon credential reached checkout (status %d)", reference, rec.Code)
+			}
+		}
+	}
+}

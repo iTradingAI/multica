@@ -18,7 +18,9 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
       }, api.getToken());
       await page.goto(`/${workspace.slug}/issues/${parent.identifier}`, { waitUntil: "domcontentloaded" });
 
-      const row = page.locator('[class~="group/row"]').filter({ hasText: child.title });
+      const row = page
+        .locator('[class~="group/sub-issues"] [class~="group/row"]')
+        .filter({ hasText: child.title });
       const priority = row.locator('[data-mc="priority-icon"]');
       const checkbox = row.getByRole("checkbox");
       const status = row.locator('[data-slot="popover-trigger"]').first();

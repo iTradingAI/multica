@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,6 +221,7 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	f := newTurnDeletionWorkspace(t)
 	issue := newTurnDeletionIssue(t, f)
 	comment, complete := turnDeletionEvents(t, f, issue, settled)
+	addTestSubscriber(t, issue, "member", testUserID, "manual")
 	neighbor := newTurnDeletionWorkspace(t)
 	neighborIssue := newTurnDeletionIssue(t, neighbor)
 	before := seedTurnDeletionCursor(t, neighbor, neighborIssue)
@@ -245,6 +247,12 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		listenerPool = turnRacePool(t, "turn-cursor-writer", writerGate)
 	}
 	bus := newTurnTestBusWithPool(t, listenerPool)
+	var unreadEvents atomic.Int32
+	bus.Subscribe(protocol.EventIssueUnreadChanged, func(e events.Event) {
+		if payload, ok := e.Payload.(map[string]any); ok && payload["issue_id"] == issue {
+			unreadEvents.Add(1)
+		}
+	})
 	router := NewRouter(deletePool, realtime.NewHub(), events.New(), analytics.NoopClient{}, nil)
 	req := httptest.NewRequestWithContext(ctx, http.MethodDelete, path, nil)
 	req.Header.Set("Authorization", "Bearer "+testToken)
@@ -327,6 +335,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		if state := readTurnDeletionCursor(t, issue); state != (turnCursorState{}) {
 			t.Errorf("%s: deleted target has a cursor row: %+v", stage, state)
 		}
+		if n := f.Count(t, "SELECT count(*) FROM issue_unread WHERE issue_id = $1", issue); n != 0 {
+			t.Errorf("%s: deleted target has %d unread rows", stage, n)
+		}
 		if route.name == "workspace" {
 			if n := f.Count(t, "SELECT count(*) FROM issue_notify_cursor WHERE workspace_id = $1", f.WorkspaceID); n != 0 {
 				t.Errorf("%s: deleted workspace has %d cursor rows", stage, n)
@@ -340,6 +351,13 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	assertEmpty("after duplicate comment delivery")
 	bus.Publish(complete)
 	assertEmpty("after task completion")
+	failed := complete
+	failed.Type = protocol.EventTaskFailed
+	bus.Publish(failed)
+	assertEmpty("after task failure")
+	if got := unreadEvents.Load(); got != 0 {
+		t.Errorf("deleted target emitted %d unread events", got)
+	}
 	if got := readTurnDeletionCursor(t, neighborIssue); got != before {
 		t.Fatalf("neighbor cursor changed: before %+v, after %+v", before, got)
 	}

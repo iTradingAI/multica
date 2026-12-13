@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -828,4 +829,48 @@ func (r fakeReplicaRow) Scan(dest ...any) error {
 	}
 	*dest[0].(*bool) = r.active
 	return nil
+}
+
+type turnPrimaryWithActiveWorkError struct {
+	db.DBTX
+}
+
+func (p turnPrimaryWithActiveWorkError) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.HasPrefix(sql, "-- name: IssueHasActiveWork ") {
+		return fakeReplicaRow{err: &pgconn.PgError{Code: "57014", Message: "fixture active-work timeout"}}
+	}
+	return p.DBTX.QueryRow(ctx, sql, args...)
+}
+
+func TestTurnSettlement_PrimaryCheckErrorKeepsTurnPending(t *testing.T) {
+	f := newTurnDeletionWorkspace(t)
+	issue := newTurnDeletionIssue(t, f)
+	comment, complete := turnDeletionEvents(t, f, issue, false)
+	addTestSubscriber(t, issue, "member", testUserID, "manual")
+	bus := newTurnTestBus(t)
+	bus.Publish(comment)
+	before := readTurnDeletionCursor(t, issue)
+	if before.pending == "" {
+		t.Fatal("fixture did not record the pending turn")
+	}
+	unavailable := db.New(turnPrimaryWithActiveWorkError{testPool})
+	settleCompletedTask(t.Context(), testPool, unavailable, bus, complete)
+	if len(issueUnreadRows(t, issue)) != 1 || countInboxRowsByType(t, testUserID, issue, "new_comment") != 0 {
+		t.Fatal("an authorized completion with an unavailable active-work check must only mark unread")
+	}
+
+	primary := db.New(testPool)
+	reads := dbreader.New(primary, fakeReplica{}, nil)
+	if _, err := sweepPendingIssueNotifications(t.Context(), testPool, unavailable, reads, bus, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTurnDeletionCursor(t, issue); got != before {
+		t.Fatalf("failed primary confirmation changed the pending turn: %+v", got)
+	}
+	if _, err := sweepPendingIssueNotifications(t.Context(), testPool, primary, reads, bus, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTurnDeletionCursor(t, issue); got.pending != "" || got.settled != before.pending {
+		t.Fatalf("sweep did not settle the turn after recovery: %+v", got)
+	}
 }
