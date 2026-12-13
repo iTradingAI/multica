@@ -212,7 +212,7 @@ function TerminalPanel({
         className="flex h-8 shrink-0 cursor-grab items-center gap-2 border-b border-surface-border px-2 select-none"
       >
         <SquareTerminal aria-hidden className="size-3.5 text-muted-foreground" />
-        <span className="truncate text-xs font-medium">
+        <span className="truncate text-caption font-medium">
           {t(($) => $.desktop.terminal.title)}
         </span>
         {/* Target picker: the local machine plus every runtime advertising
@@ -222,7 +222,7 @@ function TerminalPanel({
         <select
           data-slot="floating-terminal-target"
           aria-label={t(($) => $.desktop.terminal.target_machine)}
-          className="h-5 max-w-40 rounded-md border border-surface-border bg-background px-1 text-xs text-foreground"
+          className="h-5 max-w-40 rounded-md border border-surface-border bg-background px-1 text-caption text-foreground"
           onChange={(event) => onTargetChange(event.target.value)}
           onPointerDown={(event) => event.stopPropagation()}
           value={target}
