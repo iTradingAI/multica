@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,6 +89,196 @@ type HealthResponse struct {
 	// older consumers see no change. Diagnostic only: nothing keys off it.
 	ReloadPendingReason string            `json:"reload_pending_reason,omitempty"`
 	Workspaces          []healthWorkspace `json:"workspaces"`
+	// ActiveTasks lists sanitized metadata for in-flight tasks owned by this
+	// daemon so the Desktop menu bar can display live task details across all
+	// workspaces even when no Desktop window is open. Contains no prompts,
+	// secrets, or local filesystem paths.
+	ActiveTasks []HealthTaskSummary `json:"active_tasks,omitempty"`
+	// RecentTasks holds a bounded ring (newest first, up to maxRecentHealthTasks)
+	// of recently finished tasks owned by this daemon process.
+	RecentTasks []HealthTaskSummary `json:"recent_tasks,omitempty"`
+}
+
+// HealthTaskSummary is the sanitized per-task metadata surfaced on local /health.
+type HealthTaskSummary struct {
+	TaskID          string `json:"task_id"`
+	AgentName       string `json:"agent_name"`
+	Provider        string `json:"provider,omitempty"`
+	Kind            string `json:"kind"`
+	Title           string `json:"title"`
+	IssueID         string `json:"issue_id,omitempty"`
+	IssueIdentifier string `json:"issue_identifier,omitempty"`
+	ChatSessionID   string `json:"chat_session_id,omitempty"`
+	DocID           string `json:"doc_id,omitempty"`
+	AutopilotID     string `json:"autopilot_id,omitempty"`
+	WorkspaceSlug   string `json:"workspace_slug,omitempty"`
+	Phase           string `json:"phase"`
+	StartedAt       string `json:"started_at"`
+	CompletedAt     string `json:"completed_at,omitempty"`
+	DurationMs      int64  `json:"duration_ms,omitempty"`
+}
+
+const (
+	maxRecentHealthTasks      = 5
+	maxHealthTaskTitleRunes   = 120
+	healthTaskPhaseRunning    = "running"
+	healthTaskPhaseWaitingDir = "waiting_local_directory"
+)
+
+func clampHealthTaskTitle(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxHealthTaskTitleRunes {
+		return collapsed
+	}
+	return string(runes[:maxHealthTaskTitleRunes-1]) + "…"
+}
+
+func buildHealthTaskSummary(task Task, provider string, startedAt time.Time) HealthTaskSummary {
+	agentName := "Agent"
+	if task.Agent != nil && strings.TrimSpace(task.Agent.Name) != "" {
+		agentName = strings.TrimSpace(task.Agent.Name)
+	}
+
+	kind := "agent"
+	title := ""
+	switch {
+	case task.IssueID != "":
+		kind = "issue"
+		title = clampHealthTaskTitle(task.ThreadName)
+		if title == "" {
+			title = strings.TrimSpace(task.IssueIdentifier)
+		}
+	case task.ChatSessionID != "":
+		kind = "chat"
+		// Use the session's semantic title only; never leak raw untitled
+		// message body text on localhost /health.
+		if strings.TrimSpace(task.ThreadName) != "" && task.ThreadName != task.ChatMessage {
+			title = clampHealthTaskTitle(task.ThreadName)
+		}
+	case task.DocID != "":
+		kind = "doc"
+		if strings.TrimSpace(task.DocTitle) != "" {
+			title = clampHealthTaskTitle(task.DocTitle)
+		} else {
+			title = clampHealthTaskTitle(task.ThreadName)
+		}
+	case task.AutopilotRunID != "" || task.AutopilotID != "":
+		kind = "autopilot"
+		if strings.TrimSpace(task.AutopilotTitle) != "" {
+			title = clampHealthTaskTitle(task.AutopilotTitle)
+		} else {
+			title = clampHealthTaskTitle(task.ThreadName)
+		}
+	case task.QuickCreatePrompt != "":
+		kind = "quick_create"
+		// Keep quick-create prompts off /health; clients render a localized label.
+		title = ""
+	default:
+		title = clampHealthTaskTitle(task.ThreadName)
+	}
+
+	return HealthTaskSummary{
+		TaskID:          task.ID,
+		AgentName:       agentName,
+		Provider:        strings.TrimSpace(provider),
+		Kind:            kind,
+		Title:           title,
+		IssueID:         task.IssueID,
+		IssueIdentifier: strings.TrimSpace(task.IssueIdentifier),
+		ChatSessionID:   task.ChatSessionID,
+		DocID:           task.DocID,
+		AutopilotID:     task.AutopilotID,
+		WorkspaceSlug:   strings.TrimSpace(task.WorkspaceSlug),
+		Phase:           healthTaskPhaseRunning,
+		StartedAt:       startedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (d *Daemon) beginActiveTaskSummary(task Task, provider string) {
+	if task.ID == "" {
+		return
+	}
+	summary := buildHealthTaskSummary(task, provider, time.Now())
+	d.taskSummariesMu.Lock()
+	if d.activeTaskSummaries == nil {
+		d.activeTaskSummaries = make(map[string]HealthTaskSummary)
+	}
+	d.activeTaskSummaries[task.ID] = summary
+	d.taskSummariesMu.Unlock()
+}
+
+func (d *Daemon) setActiveTaskPhase(taskID, phase string) {
+	if taskID == "" || phase == "" {
+		return
+	}
+	d.taskSummariesMu.Lock()
+	if cur, ok := d.activeTaskSummaries[taskID]; ok {
+		cur.Phase = phase
+		d.activeTaskSummaries[taskID] = cur
+	}
+	d.taskSummariesMu.Unlock()
+}
+
+// finishActiveTaskSummary removes taskID from activeTaskSummaries and, when
+// terminalPhase is non-empty ("completed" | "failed" | "cancelled"), prepends
+// it to recentTaskSummaries (capped at maxRecentHealthTasks).
+func (d *Daemon) finishActiveTaskSummary(taskID, terminalPhase string) {
+	if taskID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	d.taskSummariesMu.Lock()
+	cur, ok := d.activeTaskSummaries[taskID]
+	delete(d.activeTaskSummaries, taskID)
+	if ok && terminalPhase != "" {
+		cur.Phase = terminalPhase
+		cur.CompletedAt = now.Format(time.RFC3339)
+		if started, err := time.Parse(time.RFC3339, cur.StartedAt); err == nil {
+			if dur := now.Sub(started).Milliseconds(); dur >= 0 {
+				cur.DurationMs = dur
+			}
+		}
+		// Deduplicate by TaskID and keep newest first, bounded.
+		next := make([]HealthTaskSummary, 0, maxRecentHealthTasks)
+		next = append(next, cur)
+		for _, prev := range d.recentTaskSummaries {
+			if prev.TaskID == cur.TaskID {
+				continue
+			}
+			if len(next) >= maxRecentHealthTasks {
+				break
+			}
+			next = append(next, prev)
+		}
+		d.recentTaskSummaries = next
+	}
+	d.taskSummariesMu.Unlock()
+}
+
+func (d *Daemon) snapshotTaskSummaries() (active []HealthTaskSummary, recent []HealthTaskSummary) {
+	d.taskSummariesMu.RLock()
+	if len(d.activeTaskSummaries) > 0 {
+		active = make([]HealthTaskSummary, 0, len(d.activeTaskSummaries))
+		for _, item := range d.activeTaskSummaries {
+			active = append(active, item)
+		}
+	}
+	if len(d.recentTaskSummaries) > 0 {
+		recent = make([]HealthTaskSummary, len(d.recentTaskSummaries))
+		copy(recent, d.recentTaskSummaries)
+	}
+	d.taskSummariesMu.RUnlock()
+
+	if len(active) > 1 {
+		sort.Slice(active, func(i, j int) bool {
+			if active[i].StartedAt != active[j].StartedAt {
+				return active[i].StartedAt < active[j].StartedAt
+			}
+			return active[i].TaskID < active[j].TaskID
+		})
+	}
+	return active, recent
 }
 
 type healthWorkspace struct {
@@ -129,15 +321,31 @@ type repoCheckoutRequest struct {
 	// directory (MAX-184). WorkDir is ignored in this mode; task-token
 	// binding still applies.
 	Reference bool `json:"reference,omitempty"`
+	// SparsePaths optionally overrides repository/project sparse-checkout
+	// defaults for this checkout (`multica repo checkout --sparse-paths`).
+	SparsePaths []string `json:"sparse_paths,omitempty"`
+	// NoSparse explicitly requests a full checkout, bypassing any project or
+	// workspace default sparse paths (`multica repo checkout --no-sparse`).
+	NoSparse bool `json:"no_sparse,omitempty"`
 }
 
 type activeRepoCheckoutTask struct {
-	WorkspaceID string
-	TaskID      string
-	IssueID     string
-	AgentID     string
-	AgentName   string
-	WorkDir     string
+	WorkspaceID          string
+	TaskID               string
+	IssueID              string
+	AgentID              string
+	AgentName            string
+	WorkDir              string
+	RuntimeOwnerID       string
+	AccountableUserID    string
+	InitiatorID          string
+	InitiatorName        string
+	InitiatorGitHubLogin string
+	InitiatorGitName     string
+	InitiatorGitEmail    string
+	AgentGitIdentityMode string
+	GitHubBotName        string
+	GitHubBotEmail       string
 }
 
 // registerActiveRepoCheckoutTask binds checkout identity to the active task.
@@ -390,6 +598,8 @@ func (d *Daemon) healthHandler(startedAt time.Time) http.HandlerFunc {
 			status = "running"
 		}
 
+		activeSummaries, recentSummaries := d.snapshotTaskSummaries()
+
 		resp := HealthResponse{
 			Status:                status,
 			PID:                   os.Getpid(),
@@ -410,6 +620,8 @@ func (d *Daemon) healthHandler(startedAt time.Time) http.HandlerFunc {
 
 			ReloadPendingReason: d.reloadPending(),
 			Workspaces:          wsList,
+			ActiveTasks:         activeSummaries,
+			RecentTasks:         recentSummaries,
 		}
 		if reporter, ok := d.repoCache.(interface{ Activity() repocache.Activity }); ok {
 			activity := reporter.Activity()
@@ -452,13 +664,45 @@ func (d *Daemon) shutdownHandler() http.HandlerFunc {
 	}
 }
 
+// gcHandler runs an on-demand GC cycle (or dry-run preview) inside the live
+// daemon process so active tasks, running local environments, and repo locks
+// are respected atomically. Bound to 127.0.0.1 only.
+func (d *Daemon) gcHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var opts ManualGCOptions
+		if r.Body != nil {
+			dec := json.NewDecoder(r.Body)
+			if err := dec.Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		if opts.HasMaxBytes && opts.MaxBytes < 0 {
+			http.Error(w, "max_bytes must be >= 0", http.StatusBadRequest)
+			return
+		}
+		report := d.RunManualGC(r.Context(), opts)
+		report.ViaDaemon = true
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(report)
+	}
+}
+
 // serveHealth runs the health HTTP server on the given listener.
 // Blocks until ctx is cancelled.
 func (d *Daemon) serveHealth(ctx context.Context, ln net.Listener, startedAt time.Time) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.healthHandler(startedAt))
 	mux.HandleFunc("/shutdown", d.shutdownHandler())
+	mux.HandleFunc("/gc", d.gcHandler())
+	mux.HandleFunc("/disk-usage", d.diskUsageHandler())
+	mux.HandleFunc("/storage/clean", d.storageCleanHandler())
 	mux.HandleFunc("/repo/checkout", d.repoCheckoutHandler())
+	mux.HandleFunc("/repo/git-credential", d.gitCredentialHandler())
 	mux.HandleFunc("/environments/start", d.environmentStartHandler())
 	mux.HandleFunc("/environments/stop", d.environmentStopHandler())
 	mux.HandleFunc("/environments/list", d.environmentListHandler())
@@ -511,6 +755,19 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			http.Error(w, "repo checkout task context does not match the active task", http.StatusForbidden)
 			return
 		}
+		if req.NoSparse && req.SparsePaths != nil {
+			http.Error(w, "no_sparse cannot be combined with sparse_paths", http.StatusBadRequest)
+			return
+		}
+		reqSparsePaths, sparseErr := repocache.NormalizeSparsePaths(req.SparsePaths)
+		if sparseErr != nil {
+			http.Error(w, sparseErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Reference && req.SparsePaths != nil {
+			http.Error(w, "reference checkout does not accept sparse_paths", http.StatusBadRequest)
+			return
+		}
 		var taskRoot, authorizedWorkDir string
 		if req.Reference {
 			// Reference checkouts land in a daemon-derived .refs path, so there
@@ -551,18 +808,21 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			return
 		}
 
-		registeredURL, err := d.ensureRepoReady(r.Context(), req.WorkspaceID, req.URL)
+		checkoutCtx, registeredURL, gitIdentity, err := d.prepareAuthorizedCheckout(r.Context(), activeTask, req.URL)
 		if err != nil {
 			if r.Context().Err() != nil {
-				d.logger.Debug("repo checkout readiness cancelled", "url", req.URL, "error", err)
 				return
 			}
-			statusCode := http.StatusInternalServerError
-			if errors.Is(err, ErrRepoNotConfigured) {
-				statusCode = http.StatusBadRequest
+			var rejection *checkoutRejection
+			switch {
+			case errors.As(err, &rejection):
+				http.Error(w, rejection.message, rejection.status)
+			case errors.Is(err, ErrRepoNotConfigured):
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			default:
+				d.logger.Error("repo checkout readiness failed", "workspace_id", req.WorkspaceID, "error", err)
+				http.Error(w, "repository checkout could not be prepared", http.StatusInternalServerError)
 			}
-			d.logger.Error("repo checkout readiness failed", "workspace_id", req.WorkspaceID, "url", req.URL, "error", err)
-			http.Error(w, err.Error(), statusCode)
 			return
 		}
 		req.URL = registeredURL
@@ -598,11 +858,18 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			if cache, ok := d.repoCache.(interface {
 				CreateReferenceWorktree(context.Context, repocache.ReferenceParams) (*repocache.WorktreeResult, error)
 			}); ok {
-				result, err = cache.CreateReferenceWorktree(r.Context(), refParams)
+				result, err = cache.CreateReferenceWorktree(checkoutCtx, refParams)
 			} else {
 				err = errors.New("reference checkout not supported by this repo cache")
 			}
 		} else {
+			var sparsePaths []string
+			if !req.NoSparse {
+				sparsePaths = reqSparsePaths
+				if len(sparsePaths) == 0 {
+					sparsePaths = d.taskRepoDefaultSparsePaths(req.WorkspaceID, req.TaskID, req.URL)
+				}
+			}
 			params := repocache.WorktreeParams{
 				WorkspaceID:         req.WorkspaceID,
 				RepoURL:             req.URL,
@@ -613,6 +880,9 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 				CoAuthoredByEnabled: d.workspaceCoAuthoredByEnabled(req.WorkspaceID),
 				IsolatedGitMetadata: req.CheckoutMode == repoCheckoutModeIsolated,
 				Fresh:               req.Fresh,
+				WorkspacesRoot:      d.cfg.WorkspacesRoot,
+				SparsePaths:         sparsePaths,
+				GitIdentity:         gitIdentity,
 			}
 			if req.RetryBusy {
 				params.LockWaitTimeout = repoCheckoutLockWaitTimeout
@@ -620,7 +890,9 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			if cache, ok := d.repoCache.(interface {
 				CreateWorktreeContext(context.Context, repocache.WorktreeParams) (*repocache.WorktreeResult, error)
 			}); ok {
-				result, err = cache.CreateWorktreeContext(r.Context(), params)
+				result, err = cache.CreateWorktreeContext(checkoutCtx, params)
+			} else if gitIdentity != nil {
+				err = errors.New("repo cache does not support authenticated checkout")
 			} else {
 				result, err = d.repoCache.CreateWorktree(params)
 			}
@@ -641,6 +913,10 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
+			if errors.Is(err, repocache.ErrInvalidSparsePath) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			d.logger.Error("repo checkout failed", "url", req.URL, "error", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -649,4 +925,233 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 	}
+}
+
+type checkoutRejection struct {
+	status  int
+	message string
+}
+
+func (e *checkoutRejection) Error() string { return e.message }
+
+func (d *Daemon) prepareAuthorizedCheckout(ctx context.Context, task activeRepoCheckoutTask, requestedURL string) (context.Context, string, *repocache.GitIdentityConfig, error) {
+	d.mu.Lock()
+	ws := d.workspaces[task.WorkspaceID]
+	d.mu.Unlock()
+	if ws == nil || d.client == nil {
+		return ctx, "", nil, &checkoutRejection{http.StatusForbidden, "repository checkout access denied"}
+	}
+	if err := ws.repoRefreshMu.Lock(ctx); err != nil {
+		return ctx, "", nil, err
+	}
+	defer ws.repoRefreshMu.Unlock()
+
+	snapshot, err := d.readWorkspaceRepos(ctx, task.WorkspaceID)
+	if err != nil {
+		return ctx, "", nil, checkoutTokenRejection(err)
+	}
+	if snapshot.WorkspaceID != "" && snapshot.WorkspaceID != task.WorkspaceID {
+		return ctx, "", nil, &checkoutRejection{http.StatusForbidden, "repository checkout access denied"}
+	}
+	d.mu.Lock()
+	taskRepos := ws.taskRepoURLs
+	registered := registeredCheckoutRepo(repoAllowlist(snapshot.Repos), taskRepos, requestedURL)
+	d.mu.Unlock()
+	if registered == "" {
+		return ctx, "", nil, ErrRepoNotConfigured
+	}
+
+	var gitIdentity *repocache.GitIdentityConfig
+	mode := agentGitIdentityMode(snapshot.Settings)
+	if len(snapshot.Settings) == 0 && task.AgentGitIdentityMode == "bot" {
+		mode = "bot"
+	}
+	if mode == "bot" {
+		tokenResp, tokenErr := d.client.IssueGitHubRepoToken(ctx, task.WorkspaceID, registered)
+		var reqErr *requestError
+		if errors.As(tokenErr, &reqErr) && reqErr.StatusCode == http.StatusNotFound && reqErr.Body == "router miss" {
+			legacy, legacyErr := d.client.verifyLegacyRepoTokenMiss(ctx, task.WorkspaceID, registered)
+			if legacyErr == nil && legacy.WorkspaceID == task.WorkspaceID {
+				snapshot = legacy
+				tokenResp, tokenErr = &GitHubRepoTokenResponse{}, nil
+			}
+		}
+		if tokenErr != nil {
+			return ctx, "", nil, checkoutTokenRejection(tokenErr)
+		}
+		if tokenResp.Managed {
+			var remoteHTTPS string
+			ctx, remoteHTTPS, err = repocache.ManagedGitContext(ctx, registered, tokenResp.Owner, tokenResp.Repo, tokenResp.Token)
+			if err != nil {
+				return ctx, "", nil, checkoutTokenRejection(err)
+			}
+			gitIdentity = d.managedCheckoutIdentity(task, registered, remoteHTTPS, tokenResp)
+		} else if task.RuntimeOwnerID == "" || isCrossUserUnconnectedTrigger(task) {
+			reason := "git checkout blocked: repository is not connected to the workspace GitHub App, and this task was not triggered by the local runtime owner. Connect the repository in Workspace Settings -> Code to avoid borrowing host personal Git credentials."
+			if tokenResp.PermissionsMissing {
+				reason = "git checkout blocked: the workspace GitHub App installation is missing required write permissions (Contents / Pull requests) for this repository. Update the GitHub App permissions in Workspace Settings -> Code."
+			}
+			return ctx, "", nil, &checkoutRejection{http.StatusForbidden, reason}
+		}
+	}
+
+	// CA, shared hook state, and cache liveness are only touched after admission.
+	d.applyWorkspaceRepos(task.WorkspaceID, snapshot)
+	if d.repoCache.Lookup(task.WorkspaceID, registered) == "" {
+		if gitIdentity != nil {
+			if _, ok := d.repoCache.(interface {
+				SyncContext(context.Context, string, []repocache.RepoInfo) error
+			}); !ok {
+				return ctx, "", nil, errors.New("repo cache does not support authenticated sync")
+			}
+		}
+		if err := d.syncWorkspaceReposContext(ctx, task.WorkspaceID, []RepoData{{URL: registered}}); err != nil {
+			return ctx, "", nil, fmt.Errorf("prepare repository cache: %w", err)
+		}
+		if d.repoCache.Lookup(task.WorkspaceID, registered) == "" {
+			return ctx, "", nil, errors.New("repository cache was not populated")
+		}
+	}
+	return ctx, registered, gitIdentity, nil
+}
+
+func checkoutTokenRejection(err error) error {
+	var reqErr *requestError
+	if errors.As(err, &reqErr) && (reqErr.StatusCode == http.StatusUnauthorized ||
+		reqErr.StatusCode == http.StatusForbidden || reqErr.Body == "access denied") {
+		return &checkoutRejection{http.StatusForbidden, "repository checkout access denied"}
+	}
+	return &checkoutRejection{http.StatusBadGateway, "failed to verify workspace GitHub App repository access"}
+}
+
+func (d *Daemon) managedCheckoutIdentity(activeTask activeRepoCheckoutTask, repoURL, remoteHTTPS string, tokenResp *GitHubRepoTokenResponse) *repocache.GitIdentityConfig {
+	authorName := strings.TrimSpace(activeTask.AgentName)
+	if authorName == "" {
+		authorName = "Multica Agent"
+	} else {
+		authorName = authorName + " (Multica)"
+	}
+	botLogin := strings.TrimSpace(tokenResp.BotLogin)
+	if botLogin == "" {
+		botLogin = strings.TrimSpace(activeTask.GitHubBotName)
+	}
+	if botLogin == "" {
+		botLogin = "multica[bot]"
+	}
+	botEmail := strings.TrimSpace(tokenResp.BotEmail)
+	if botEmail == "" {
+		botEmail = strings.TrimSpace(activeTask.GitHubBotEmail)
+	}
+	if botEmail == "" {
+		botEmail = "github@multica.ai"
+	}
+	trailer := repocache.CoAuthorTrailerNone
+	if email := strings.TrimSpace(activeTask.InitiatorGitEmail); email != "" {
+		coName := strings.TrimSpace(activeTask.InitiatorGitName)
+		if coName == "" {
+			coName = strings.TrimSpace(activeTask.InitiatorName)
+		}
+		if coName == "" {
+			coName = strings.TrimSpace(activeTask.InitiatorGitHubLogin)
+		}
+		if coName != "" {
+			trailer = fmt.Sprintf("Co-authored-by: %s <%s>", coName, email)
+		}
+	}
+	var credHelperURL string
+	if d.cfg.HealthPort > 0 && tokenResp.Owner != "" && tokenResp.Repo != "" {
+		credHelperURL = fmt.Sprintf("http://127.0.0.1:%d/repo/git-credential", d.cfg.HealthPort)
+	}
+	return &repocache.GitIdentityConfig{
+		AuthorName:          authorName,
+		AuthorEmail:         botEmail,
+		CommitterName:       botLogin,
+		CommitterEmail:      botEmail,
+		DisableSigning:      true,
+		SourceRepoURL:       repoURL,
+		RemoteHTTPSURL:      remoteHTTPS,
+		GitHubOwner:         tokenResp.Owner,
+		GitHubRepo:          tokenResp.Repo,
+		CredentialHelperURL: credHelperURL,
+		CoAuthorTrailer:     trailer,
+	}
+}
+
+// gitCredentialHandler responds to Git credential helper `get` requests from
+// managed Bot worktrees. It authenticates the caller with the active task's
+// MULTICA_TOKEN, parses host+path from git-credential stdin format, mints a
+// fresh single-repository GitHub App token via the server, and replies in
+// git-credential key=value format so tokens never rest on disk.
+func (d *Daemon) gitCredentialHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		activeTask, authResult := d.activeRepoCheckoutTask(r)
+		if authResult != repoCheckoutAuthOK {
+			d.writeRepoCheckoutAuthError(w, authResult)
+			return
+		}
+		if d.client == nil {
+			http.Error(w, "daemon client unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+		if err != nil {
+			http.Error(w, "failed to read credential request", http.StatusBadRequest)
+			return
+		}
+		var host, repoPath string
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimRight(line, "\r")
+			key, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch strings.TrimSpace(key) {
+			case "host":
+				host = strings.TrimSpace(val)
+			case "path":
+				repoPath = strings.TrimPrefix(strings.TrimSpace(val), "/")
+			}
+		}
+		if !strings.EqualFold(host, "github.com") || repoPath == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		repoURL := "https://github.com/" + repoPath
+		tokenResp, err := d.client.IssueGitHubRepoToken(r.Context(), activeTask.WorkspaceID, repoURL)
+		if err != nil {
+			d.logger.Warn("git credential helper: token fetch failed",
+				"workspace_id", activeTask.WorkspaceID,
+				"task_id", activeTask.TaskID,
+				"error", err,
+			)
+			http.Error(w, "failed to obtain GitHub App token", http.StatusBadGateway)
+			return
+		}
+		if tokenResp == nil || !tokenResp.Managed || tokenResp.Token == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "username=x-access-token\npassword=%s\n", tokenResp.Token)
+	}
+}
+
+func isCrossUserTask(initiatorID, accountableUserID, runtimeOwnerID string) bool {
+	if runtimeOwnerID == "" {
+		return false
+	}
+	if initiatorID != "" {
+		return initiatorID != runtimeOwnerID
+	}
+	// Unattended tasks (e.g. autopilot) have no direct human originator; allow
+	// local-owner fallback only when the accountable owner matches the runtime owner.
+	return accountableUserID != runtimeOwnerID
+}
+
+func isCrossUserUnconnectedTrigger(task activeRepoCheckoutTask) bool {
+	return isCrossUserTask(task.InitiatorID, task.AccountableUserID, task.RuntimeOwnerID)
 }

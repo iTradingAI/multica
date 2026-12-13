@@ -253,7 +253,7 @@ func testLinkedJunctionGuard(t *testing.T, removal bool) {
 			} else if removal {
 				err = removeLinkedWorktreeContext(context.Background(), actualBare, linked.Path)
 			} else {
-				err = isolateWorktreeIdentityContext(context.Background(), actualBare, linked.Path)
+				err = isolateWorktreeIdentityContext(context.Background(), actualBare, linked.Path, nil)
 			}
 			records := readGuardCommands(t, log)
 			if strings.HasPrefix(name, "same-") {

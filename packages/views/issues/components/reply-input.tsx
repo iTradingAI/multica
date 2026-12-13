@@ -13,6 +13,7 @@ import { ActorAvatar } from "../../common/actor-avatar";
 import { contentReferencesAttachment, type AgentTask, type Attachment } from "@multica/core/types";
 import { useShortcut } from "@multica/core/shortcuts";
 import { ShortcutKeycaps } from "../../common/shortcut-keycaps";
+import { useCommentDraftFlush } from "../hooks/use-comment-draft-flush";
 import { useCommentDraftStore, type CommentDraftKey } from "@multica/core/issues/stores";
 import { usePendingCommentsStore } from "@multica/core/issues/stores/pending-comments-store";
 import { registerReplyComposerFocus } from "./composer-focus";
@@ -36,7 +37,6 @@ import {
 } from "./composer-frame";
 import { commentTriggerPreviewSignature, useCommentTriggerPreview } from "../hooks/use-comment-trigger-preview";
 import { useRecipientActions } from "../hooks/use-recipient-actions";
-import { SteerAttachmentNotice } from "./steer-attachment-notice";
 import { useStopRunsBeforeSend } from "./use-stop-runs-before-send";
 import { useCommentUploads } from "./use-comment-uploads";
 import { useQuickActionMenu } from "../hooks/use-quick-action-menu";
@@ -81,6 +81,9 @@ interface ReplyInputProps {
   /** Whether a running turn takes this reply by default: true for the turn
    *  that belongs to this thread. Other recipients' turns can still be chosen. */
   steerByDefault?: (task: AgentTask) => boolean;
+  /** Restricts recipient run state to tasks in this reply's thread lane so
+   *  parallel threads for the same agent do not cross-steer each other. */
+  taskFilter?: (task: AgentTask) => boolean;
 }
 
 const NEVER_STEER_BY_DEFAULT = () => false;
@@ -104,6 +107,7 @@ function ReplyInput({
   annotationComposer,
   targetMissing = false,
   steerByDefault = NEVER_STEER_BY_DEFAULT,
+  taskFilter,
 }: ReplyInputProps) {
   const { t } = useT("issues");
   const { t: tEditor } = useT("editor");
@@ -140,16 +144,12 @@ function ReplyInput({
   // CommentInput.
   const { uploads, attachments: pendingAttachments, handleUpload, removeUpload, gate, storageRefusal, dismissStorageRefusal } =
     useCommentUploads(draftKey, { issueId }, uploadGate, editorRef);
-  const hasAttachments = useMemo(
-    () => pendingAttachments.some((a) => contentReferencesAttachment(content, a)) || gate.uploading,
-    [pendingAttachments, content, gate.uploading],
-  );
-  const { recipients, attachmentsBlockSteer, routing, setAction, reset: resetRecipients } = useRecipientActions({
+  const { recipients, routing, setAction, reset: resetRecipients } = useRecipientActions({
     issueId,
     agents: triggerPreview.agents,
     allowSteer: true,
-    hasAttachments,
     steerByDefault,
+    taskFilter,
     resetKey: `${issueId}:${previewParentId}`,
   });
   const stopRunsBeforeSend = useStopRunsBeforeSend(issueId);
@@ -196,21 +196,7 @@ function ReplyInput({
     onDrop: lazy.uploadOrQueue,
   });
 
-  // Flush on tab close / mobile background — same rationale as CommentInput.
-  useEffect(() => {
-    if (!draftKey) return;
-    const flush = () => {
-      const md = editorRef.current?.getMarkdown();
-      if (md && md.trim().length > 0) setDraft(draftKey, md);
-    };
-    const onVis = () => { if (document.visibilityState === "hidden") flush(); };
-    document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("pagehide", flush);
-    return () => {
-      document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("pagehide", flush);
-    };
-  }, [draftKey, setDraft]);
+  useCommentDraftFlush(draftKey, editorRef);
 
   // Await-then-render send (see CommentInput): the shared hook keeps the text,
   // locks + spins, and clears only once the server accepts it.
@@ -380,7 +366,6 @@ function ReplyInput({
         className="relative flex min-w-0 flex-1 flex-col"
         onFocusCapture={voice.onFocusCapture}
       >
-        {attachmentsBlockSteer && <SteerAttachmentNotice />}
         {draftKey && annotations.length > 0 && <>
           {targetMissing && <p role="alert" className="mb-2 text-caption text-destructive">{t(($) => $.reply.annotations.target_deleted)}</p>}
           <ReplyAnnotations draftKey={draftKey} annotations={annotations}

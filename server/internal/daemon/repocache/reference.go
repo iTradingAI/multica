@@ -103,6 +103,11 @@ func (c *Cache) CreateReferenceWorktree(ctx context.Context, params ReferencePar
 		return nil, context.Cause(ctx)
 	}
 
+	ctx, err = bindManagedGitOrigin(ctx, barePath)
+	if err != nil {
+		return nil, err
+	}
+
 	// Same liveness semantics as the task-worktree path: asking is what makes
 	// the cache wanted, whether or not this checkout succeeds.
 	MarkUsed(barePath, c.logger)
@@ -110,6 +115,9 @@ func (c *Cache) CreateReferenceWorktree(ctx context.Context, params ReferencePar
 	if err := gitFetchContext(ctx, barePath); err != nil {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
+		}
+		if managedGitFrom(ctx) != nil {
+			return nil, err
 		}
 		c.logger.Warn("repo checkout: fetch failed, reference may be stale",
 			"url", params.RepoURL,
@@ -129,6 +137,13 @@ func (c *Cache) CreateReferenceWorktree(ctx context.Context, params ReferencePar
 	}
 
 	if isGitWorktree(params.Path) {
+		if other := otherRepoCheckout(ctx, barePath, params.Path); other != "" {
+			return nil, fmt.Errorf("%w: reference path holds %s", ErrCheckoutPathTaken, other)
+		}
+		ctx, err = bindManagedGitOrigin(ctx, params.Path)
+		if err != nil {
+			return nil, err
+		}
 		return c.refreshReferenceWorktree(ctx, barePath, params, baseRef)
 	}
 

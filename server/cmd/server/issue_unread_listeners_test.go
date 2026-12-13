@@ -32,7 +32,10 @@ func issueUnreadRows(t *testing.T, issueID string) map[string][2]string {
 func TestIssueUnread_RunEndMarksSubscribedMembers(t *testing.T) {
 	queries := db.New(testPool)
 	bus := events.New()
-	registerIssueUnreadListeners(bus, queries)
+	// Completed runs are marked by turn settlement; failed runs by the unread
+	// listener. Wire both the way main does.
+	registerNotificationListeners(bus, testPool)
+	registerIssueUnreadListeners(bus, queries, testPool)
 
 	emails := []string{
 		"unread-subscriber@multica.ai", "unread-delegated@multica.ai",

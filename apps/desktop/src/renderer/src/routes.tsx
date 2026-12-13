@@ -1,105 +1,54 @@
-import { DocsHomePage } from "@multica/views/docs";
-import { DocRoute, DocHistoryRoute, DocFolderRoute } from "./pages/doc-pages";
 import { lazy, useLayoutEffect } from "react";
 import { createMemoryRouter, Outlet, useLocation } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
-
 import { WorkspaceRouteLayout } from "./components/workspace-route-layout";
 import { DesktopRouteErrorPage } from "./components/route-error-page";
 import { loadPage } from "./platform/lazy-page";
 import { IssueViewUrlSync } from "./platform/issue-view-tabs";
 import { useRenderedRouteStore } from "./stores/rendered-route-store";
+// Static on purpose: the shell (tab titles, inbox panel, search, create-issue
+// modal) already imports this barrel, so a lazy import would not split it.
+import { IssuesPage } from "@multica/views/issues/components";
+// Static too: the page is a thin wrapper over IssueDetailRoute from the same
+// barrel, so a lazy import splits nothing. It would still suspend the first
+// render, and React holds the content for 300ms after a Suspense fallback
+// shows, which delayed opening an issue on launch by ~140ms (MUL-11039).
+import { IssueDetailPage } from "./pages/issue-detail-page";
+
+const DocsHomePage = lazy(() => loadPage(import("@multica/views/docs").then((m) => ({ default: m.DocsHomePage }))));
+const DocRoute = lazy(() => loadPage(import("./pages/doc-pages").then((m) => ({ default: m.DocRoute }))));
+const DocHistoryRoute = lazy(() => loadPage(import("./pages/doc-pages").then((m) => ({ default: m.DocHistoryRoute }))));
+const DocFolderRoute = lazy(() => loadPage(import("./pages/doc-pages").then((m) => ({ default: m.DocFolderRoute }))));
+const ProjectDetailPage = lazy(() => loadPage(import("./pages/project-detail-page").then((m) => ({ default: m.ProjectDetailPage }))));
+const AutopilotDetailPage = lazy(() => loadPage(import("./pages/autopilot-detail-page").then((m) => ({ default: m.AutopilotDetailPage }))));
+const SkillDetailPage = lazy(() => loadPage(import("./pages/skill-detail-page").then((m) => ({ default: m.SkillDetailPage }))));
+const AppDetailPage = lazy(() => loadPage(import("./pages/app-detail-page").then((m) => ({ default: m.AppDetailPage }))));
+const AgentDetailPage = lazy(() => loadPage(import("./pages/agent-detail-page").then((m) => ({ default: m.AgentDetailPage }))));
+const AiBuilderSessionPage = lazy(() => loadPage(import("./pages/ai-builder-session-page").then((m) => ({ default: m.AiBuilderSessionPage }))));
+const MemberDetailPage = lazy(() => loadPage(import("./pages/member-detail-page").then((m) => ({ default: m.MemberDetailPage }))));
+const RuntimeDetailPage = lazy(() => loadPage(import("./pages/runtime-detail-page").then((m) => ({ default: m.RuntimeDetailPage }))));
+const RuntimeSettingsPage = lazy(() => loadPage(import("./pages/runtime-detail-page").then((m) => ({ default: m.RuntimeSettingsPage }))));
+const AttachmentPreviewRoute = lazy(() => loadPage(import("./pages/attachment-preview-page").then((m) => ({ default: m.AttachmentPreviewRoute }))));
+const ProjectsPage = lazy(() => loadPage(import("@multica/views/projects/components").then((m) => ({ default: m.ProjectsPage }))));
+const DashboardPage = lazy(() => loadPage(import("@multica/views/dashboard").then((m) => ({ default: m.DashboardPage }))));
+const AutopilotsPage = lazy(() => loadPage(import("@multica/views/autopilots/components").then((m) => ({ default: m.AutopilotsPage }))));
+const MyIssuesPage = lazy(() => loadPage(import("@multica/views/my-issues").then((m) => ({ default: m.MyIssuesPage }))));
+const SkillsPage = lazy(() => loadPage(import("@multica/views/skills").then((m) => ({ default: m.SkillsPage }))));
+const AppsPage = lazy(() => loadPage(import("@multica/views/apps").then((m) => ({ default: m.AppsPage }))));
+const DesktopRuntimesPage = lazy(() => loadPage(import("./components/desktop-runtimes-page").then((m) => ({ default: m.DesktopRuntimesPage }))));
+const DesktopAgentsPage = lazy(() => loadPage(import("./components/desktop-agents-page").then((m) => ({ default: m.DesktopAgentsPage }))));
+const ManualCreateAgentPage = lazy(() => loadPage(import("@multica/views/agents").then((m) => ({ default: m.ManualCreateAgentPage }))));
+const DesktopChooseRuntimePage = lazy(() => loadPage(import("./components/desktop-choose-runtime-page").then((m) => ({ default: m.DesktopChooseRuntimePage }))));
+const AgentCreatedPage = lazy(() => loadPage(import("./pages/agent-created-page").then((m) => ({ default: m.AgentCreatedPage }))));
+const SquadsPage = lazy(() => loadPage(import("@multica/views/squads/components").then((m) => ({ default: m.SquadsPage }))));
+const SquadDetailPageView = lazy(() => loadPage(import("@multica/views/squads/components").then((m) => ({ default: m.SquadDetailPage }))));
+const AllViewsPage = lazy(() => loadPage(import("@multica/views/issue-views").then((m) => ({ default: m.AllViewsPage }))));
+const InboxPage = lazy(() => loadPage(import("@multica/views/inbox").then((m) => ({ default: m.InboxPage }))));
+const ChatPage = lazy(() => loadPage(import("@multica/views/chat").then((m) => ({ default: m.ChatPage }))));
+const DesktopSettingsRoute = lazy(() => loadPage(import("./pages/settings-page").then((m) => ({ default: m.DesktopSettingsRoute }))));
 
 const WORKSPACE_VIEW_SCOPE = { scope_type: "workspace" } as const;
 const MY_VIEW_SCOPE = { scope_type: "my" } as const;
-
-const IssueDetailPage = lazy(() =>
-  loadPage(import("./pages/issue-detail-page").then((m) => ({ default: m.IssueDetailPage }))),
-);
-const ProjectDetailPage = lazy(() =>
-  loadPage(import("./pages/project-detail-page").then((m) => ({ default: m.ProjectDetailPage }))),
-);
-const AutopilotDetailPage = lazy(() =>
-  loadPage(import("./pages/autopilot-detail-page").then((m) => ({ default: m.AutopilotDetailPage }))),
-);
-const AppsPage = lazy(() =>
-  loadPage(import("@multica/views/apps").then((m) => ({ default: m.AppsPage }))),
-);
-const AppDetailPage = lazy(() =>
-  loadPage(import("./pages/app-detail-page").then((m) => ({ default: m.AppDetailPage }))),
-);
-const SkillDetailPage = lazy(() =>
-  loadPage(import("./pages/skill-detail-page").then((m) => ({ default: m.SkillDetailPage }))),
-);
-const AgentDetailPage = lazy(() =>
-  loadPage(import("./pages/agent-detail-page").then((m) => ({ default: m.AgentDetailPage }))),
-);
-const AiBuilderSessionPage = lazy(() =>
-  loadPage(import("./pages/ai-builder-session-page").then((m) => ({ default: m.AiBuilderSessionPage }))),
-);
-const MemberDetailPage = lazy(() =>
-  loadPage(import("./pages/member-detail-page").then((m) => ({ default: m.MemberDetailPage }))),
-);
-const RuntimeDetailPage = lazy(() =>
-  loadPage(import("./pages/runtime-detail-page").then((m) => ({ default: m.RuntimeDetailPage }))),
-);
-const RuntimeSettingsPage = lazy(() =>
-  loadPage(import("./pages/runtime-detail-page").then((m) => ({ default: m.RuntimeSettingsPage }))),
-);
-const AttachmentPreviewRoute = lazy(() =>
-  loadPage(import("./pages/attachment-preview-page").then((m) => ({ default: m.AttachmentPreviewRoute }))),
-);
-const IssuesPage = lazy(() =>
-  loadPage(import("@multica/views/issues/components").then((m) => ({ default: m.IssuesPage }))),
-);
-const ProjectsPage = lazy(() =>
-  loadPage(import("@multica/views/projects/components").then((m) => ({ default: m.ProjectsPage }))),
-);
-const DashboardPage = lazy(() =>
-  loadPage(import("@multica/views/dashboard").then((m) => ({ default: m.DashboardPage }))),
-);
-const AutopilotsPage = lazy(() =>
-  loadPage(import("@multica/views/autopilots/components").then((m) => ({ default: m.AutopilotsPage }))),
-);
-const MyIssuesPage = lazy(() =>
-  loadPage(import("@multica/views/my-issues").then((m) => ({ default: m.MyIssuesPage }))),
-);
-const SkillsPage = lazy(() =>
-  loadPage(import("@multica/views/skills").then((m) => ({ default: m.SkillsPage }))),
-);
-const DesktopRuntimesPage = lazy(() =>
-  loadPage(import("./components/desktop-runtimes-page").then((m) => ({ default: m.DesktopRuntimesPage }))),
-);
-const DesktopAgentsPage = lazy(() =>
-  loadPage(import("./components/desktop-agents-page").then((m) => ({ default: m.DesktopAgentsPage }))),
-);
-const DesktopChooseRuntimePage = lazy(() =>
-  loadPage(import("./components/desktop-choose-runtime-page").then((m) => ({ default: m.DesktopChooseRuntimePage }))),
-);
-const AgentCreatedPage = lazy(() =>
-  loadPage(import("./pages/agent-created-page").then((m) => ({ default: m.AgentCreatedPage }))),
-);
-const ManualCreateAgentPage = lazy(() =>
-  loadPage(import("@multica/views/agents/manual-create-agent-page").then((m) => ({ default: m.ManualCreateAgentPage }))),
-);
-const SquadsPage = lazy(() =>
-  loadPage(import("@multica/views/squads/components").then((m) => ({ default: m.SquadsPage }))),
-);
-const SquadDetailPageView = lazy(() =>
-  loadPage(import("@multica/views/squads/components").then((m) => ({ default: m.SquadDetailPage }))),
-);
-const AllViewsPage = lazy(() =>
-  loadPage(import("@multica/views/issue-views").then((m) => ({ default: m.AllViewsPage }))),
-);
-const InboxPage = lazy(() =>
-  loadPage(import("@multica/views/inbox").then((m) => ({ default: m.InboxPage }))),
-);
-const ChatPage = lazy(() =>
-  loadPage(import("@multica/views/chat").then((m) => ({ default: m.ChatPage }))),
-);
-const DesktopSettingsRoute = lazy(() =>
-  loadPage(import("./pages/settings-page").then((m) => ({ default: m.DesktopSettingsRoute }))),
-);
 
 /**
  * Publishes the committed pathname. A layout effect, so the shell's update

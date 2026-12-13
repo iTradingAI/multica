@@ -45,7 +45,7 @@ func TestTaskProcessCleanupIndexMigrationAndPlans(t *testing.T) {
 	}
 	queries := make(map[string]string)
 	for _, name := range []string{"TaskBlockedByProcessCleanup", "TaskWaitingForProcessCleanup"} {
-		_, query, ok := strings.Cut(string(source), "-- name: "+name+" :one\n")
+		_, query, ok := strings.Cut(strings.ReplaceAll(string(source), "\r\n", "\n"), "-- name: "+name+" :one\n")
 		if !ok {
 			t.Fatalf("missing query %s", name)
 		}

@@ -18,6 +18,8 @@ import (
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
@@ -54,19 +56,19 @@ func turnDeletionEvents(t *testing.T, f *testutil.Fixture, issue string, settled
 		"author_type": "agent", "author_id": agent, "source_task_id": task,
 	})
 	return events.Event{
-		Type: protocol.EventCommentCreated, WorkspaceID: f.WorkspaceID,
-		ActorID: agent, ActorType: "agent",
-		Payload: map[string]any{
-			"comment": handler.CommentResponse{
-				ID: comment, IssueID: issue, AuthorType: "agent", AuthorID: agent,
-				Content: content, Type: "comment", SourceTaskID: &task,
+			Type: protocol.EventCommentCreated, WorkspaceID: f.WorkspaceID,
+			ActorID: agent, ActorType: "agent",
+			Payload: map[string]any{
+				"comment": handler.CommentResponse{
+					ID: comment, IssueID: issue, AuthorType: "agent", AuthorID: agent,
+					Content: content, Type: "comment", SourceTaskID: &task,
+				},
+				"issue_title": "Turn cursor deletion", "issue_status": "todo",
 			},
-			"issue_title": "Turn cursor deletion", "issue_status": "todo",
-		},
-	}, events.Event{
-		Type: protocol.EventTaskCompleted, WorkspaceID: f.WorkspaceID, ActorType: "system",
-		Payload: map[string]any{"issue_id": issue, "task_id": task, "agent_id": agent},
-	}
+		}, events.Event{
+			Type: protocol.EventTaskCompleted, WorkspaceID: f.WorkspaceID, ActorType: "system",
+			Payload: map[string]any{"issue_id": issue, "task_id": task, "agent_id": agent},
+		}
 }
 
 type turnCursorState struct {
@@ -352,7 +354,16 @@ func TestTurnSettlement_CursorRejectsWrongWorkspace(t *testing.T) {
 			comment, complete := turnDeletionEvents(t, f, issue, mode == "settled")
 			comment.WorkspaceID = wrong.WorkspaceID
 			complete.WorkspaceID = wrong.WorkspaceID
+			addTestSubscriber(t, issue, "member", testUserID, "manual")
 			bus := newTurnTestBus(t)
+			issueUUID, err := util.ParseUUID(issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unreadEvents := 0
+			bus.Subscribe(protocol.EventIssueUnreadChanged, func(e events.Event) {
+				unreadEvents++
+			})
 
 			bus.Publish(comment)
 			if got := readTurnDeletionCursor(t, issue); got != (turnCursorState{}) {
@@ -361,9 +372,48 @@ func TestTurnSettlement_CursorRejectsWrongWorkspace(t *testing.T) {
 			before := seedTurnDeletionCursor(t, f, issue)
 			bus.Publish(comment)
 			bus.Publish(complete)
+			failed := complete
+			failed.Type = protocol.EventTaskFailed
+			bus.Publish(failed)
+			// The sweep uses the cursor workspace to authorize the unread write.
+			markIssueUnreadForComment(t.Context(), testPool, bus, db.New(testPool), wrong.WorkspaceID, issueUUID, db.Comment{
+				AuthorID: optionalUUID(comment.ActorID),
+			})
+			if rows := issueUnreadRows(t, issue); len(rows) != 0 || unreadEvents != 0 {
+				t.Fatalf("wrong workspace wrote unread rows or published an event: %v, %d", rows, unreadEvents)
+			}
 			if got := readTurnDeletionCursor(t, issue); got != before {
 				t.Fatalf("wrong workspace changed a cursor: before %+v, after %+v", before, got)
 			}
 		})
+	}
+}
+
+func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
+	f := newTurnDeletionWorkspace(t)
+	issue := newTurnDeletionIssue(t, f)
+	seedTurnDeletionCursor(t, f, issue)
+	cutoff := time.Now().Add(-time.Hour)
+	f.Exec(t, "UPDATE issue_notify_cursor SET pending_since = $2 WHERE issue_id = $1",
+		issue, cutoff.Add(-time.Minute))
+
+	// The scan saw an overdue cursor. A replacement committed before the
+	// sweeper could lock the issue, so the scan's grace decision is obsolete.
+	pending, _ := turnDeletionEvents(t, f, issue, false)
+	comment := pending.Payload.(map[string]any)["comment"].(handler.CommentResponse)
+	f.Exec(t, "UPDATE issue_notify_cursor SET pending_comment_id = $2, pending_since = now() WHERE issue_id = $1",
+		issue, comment.ID)
+	live := readTurnDeletionCursor(t, issue)
+	issueID, err := util.ParseUUID(issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := settleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, nil, cutoff)
+	if err != nil || result != nil {
+		t.Fatalf("stale sweep must leave the replacement pending, got %v, %v", result, err)
+	}
+	if after := readTurnDeletionCursor(t, issue); after != live {
+		t.Fatalf("stale sweep changed the cursor: before %+v, after %+v", live, after)
 	}
 }
