@@ -93,7 +93,7 @@ func (m *managedGit) env() []string {
 		name = strings.ToUpper(name)
 		switch {
 		case strings.HasPrefix(name, "GIT_"), strings.HasPrefix(name, "GCM_"),
-			strings.HasSuffix(name, "_PROXY"), name == "SSLKEYLOGFILE", name == "NETRC":
+			strings.HasSuffix(name, "_PROXY"), name == "SSLKEYLOGFILE", name == "NETRC", name == "CURL_SSL_BACKEND":
 			continue
 		default:
 			env = append(env, entry)
@@ -161,6 +161,7 @@ func bindManagedGitOrigin(ctx context.Context, repoPath string) (context.Context
 		}
 		switch {
 		case strings.HasPrefix(key, "remote.") && !strings.HasPrefix(key, "remote.origin."),
+			key == "remote.origin.proxy", key == "remote.origin.proxyauthmethod", key == "remote.origin.vcs",
 			strings.HasPrefix(key, "filter."),
 			strings.HasPrefix(key, "http.") && managedLocalHTTPOverride(key):
 			return ctx, fmt.Errorf("local Git configuration: %w", errUnsafeManagedRemote)
@@ -196,6 +197,8 @@ func managedLocalHTTPOverride(key string) bool {
 	switch name {
 	case "extraheader", "sslverify", "followredirects", "proxy":
 		return key != "http."+name
+	case "sslcert", "sslkey", "cookiefile", "savecookies", "delegation", "emptyauth", "proactiveauth":
+		return true
 	default:
 		return false
 	}
