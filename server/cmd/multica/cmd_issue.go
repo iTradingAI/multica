@@ -408,7 +408,7 @@ var issueCommentAddCmd = &cobra.Command{
 		"`multica issue runs <issue-id> --active --output json`). A run that cannot take the message gets the " +
 		"normal trigger; the command reports per run whether it was steered or queued, coalesced, deferred or " +
 		"blocked. If a steered run ends before reading an agent's message, the message is handled in a follow-up " +
-		"run. Steering cannot carry attachments.",
+		"run.",
 	Args: exactArgs(1),
 	RunE: runIssueCommentAdd,
 }
@@ -455,8 +455,7 @@ var issueCommentPinCmd = &cobra.Command{
 	Use:   "pin <comment-id>",
 	Short: "Pin a comment to the top of its issue",
 	Long: "Pin a comment so it is listed above the issue's activity and returned as pinned_comments " +
-		"by `issue get`. Use it for the comment that holds the current conclusion. An issue can have " +
-		"at most 3 pinned comments.",
+		"by `issue get`. Use it for comments that hold important conclusions or decisions.",
 	Args: exactArgs(1),
 	RunE: runIssueCommentPin,
 }
@@ -1219,7 +1218,7 @@ func runIssuePullRequests(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -1441,7 +1440,9 @@ func runIssueGet(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	// The endpoint takes the key itself, so this is the only issue GET; a key
+	// is not resolved to a UUID first (that fetched the issue twice).
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -1449,6 +1450,10 @@ func runIssueGet(cmd *cobra.Command, args []string) error {
 	var issue map[string]any
 	if err := client.GetJSON(ctx, "/api/issues/"+issueRef.ID, &issue); err != nil {
 		return fmt.Errorf("get issue: %w", err)
+	}
+	issueID := strVal(issue, "id")
+	if issueID == "" {
+		issueID = issueRef.ID
 	}
 
 	output, _ := cmd.Flags().GetString("output")
@@ -1483,7 +1488,7 @@ func runIssueGet(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	if pinned, ok := loadPinnedComments(ctx, client, issueRef.ID); ok {
+	if pinned, ok := loadPinnedComments(ctx, client, issueID); ok {
 		issue["pinned_comments"] = pinned
 	}
 	return cli.PrintJSON(os.Stdout, issue)
@@ -1541,7 +1546,7 @@ func runIssueChildren(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -2922,7 +2927,7 @@ func runIssueCommentList(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -3115,9 +3120,6 @@ func runIssueCommentAdd(cmd *cobra.Command, args []string) error {
 	timeout := cli.APITimeout()
 	steerInputs, _ := cmd.Flags().GetStringSlice("steer")
 	steerActive, _ := cmd.Flags().GetBool("steer-active")
-	if (len(steerInputs) > 0 || steerActive) && len(attachments) > 0 {
-		return fmt.Errorf("--steer / --steer-active cannot be combined with --attachment: a running turn takes text only; post the files in a separate comment")
-	}
 	if len(attachments) > 0 {
 		timeout = cli.AtLeastAPITimeout(60 * time.Second)
 	}
@@ -3462,7 +3464,7 @@ func runIssueRuns(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -3571,7 +3573,7 @@ func runIssueUsage(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}
@@ -3886,7 +3888,7 @@ func runIssueSubscriberList(cmd *cobra.Command, args []string) error {
 	ctx, cancel := cli.APIContext(context.Background())
 	defer cancel()
 
-	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	issueRef, err := resolveIssuePathRef(ctx, client, args[0])
 	if err != nil {
 		return fmt.Errorf("resolve issue: %w", err)
 	}

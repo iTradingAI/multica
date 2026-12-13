@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Outlet, useLocation, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { WorkspaceSlugProvider } from "@multica/core/paths";
@@ -16,6 +16,8 @@ import { SourceBackfillModal } from "@multica/views/onboarding";
 import { PageLoading } from "./page-loading";
 import { useTabStore } from "@/stores/tab-store";
 import { useWindowOverlayStore } from "@/stores/window-overlay-store";
+import { ScrollRestorationProvider } from "@multica/views/platform";
+import { createScrollRestorationAdapter } from "@/platform/tab-coordinator";
 import { DocumentTitleSync } from "./document-title-sync";
 
 /**
@@ -24,10 +26,7 @@ import { DocumentTitleSync } from "./document-title-sync";
  * guards) and read by the unmount cleanup, which must not release a singleton
  * a successor has already taken over (MUL-6303 / #7086).
  *
- * Module scope rather than context: the two instances that have to agree here
- * never share a React tree. Desktop mounts exactly one tab at a time and keys
- * the host on the active tab id (tab-content.tsx), so switching or opening a
- * tab tears the whole router subtree down and builds a new one beside it.
+ * A reload or workspace change can replace the host in the same commit.
  */
 let singletonOwner: symbol | null = null;
 
@@ -49,12 +48,13 @@ let singletonOwner: symbol | null = null;
  * the WindowOverlay takes over (zero valid workspaces).
  */
 export function WorkspaceRouteLayout() {
-  const { pathname } = useLocation();
+  const location = useLocation();
+  const { pathname } = location;
+  const tabId: string | undefined = location.state?.tabId;
+  const adapter = useMemo(() => tabId ? createScrollRestorationAdapter(tabId) : null, [tabId]);
   const { workspaceSlug } = useParams<{ workspaceSlug: string }>();
   // Identity for this mounted instance. A Symbol so two layouts can never
-  // compare equal — including the incoming and outgoing layout of a
-  // same-workspace tab swap, which carry the same slug and workspace id and
-  // are therefore indistinguishable by value.
+  // compare equal, even when reload creates a successor with the same slug.
   const [instanceId] = useState(() => Symbol("workspace-route-layout"));
   const user = useAuthStore((s) => s.user);
   const isAuthLoading = useAuthStore((s) => s.isLoading);
@@ -184,7 +184,11 @@ export function WorkspaceRouteLayout() {
       <VoiceWorkspaceWords />
       <div data-route-pathname={pathname} style={{ display: "contents" }}>
         <Suspense key={pathname} fallback={<PageLoading />}>
-          <Outlet />
+          {adapter ? (
+            <ScrollRestorationProvider key={tabId} adapter={adapter}>
+              <Outlet />
+            </ScrollRestorationProvider>
+          ) : <Outlet />}
         </Suspense>
       </div>
       {/* Source-attribution backfill: same Dialog the web shell mounts
