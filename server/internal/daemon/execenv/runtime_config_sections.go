@@ -50,6 +50,13 @@ func writeHeader(b *strings.Builder) {
 	}
 }
 
+func larkCLICommand() string {
+	if runtimeGOOS == "windows" {
+		return `& "$env:LARK_CLI_PATH"`
+	}
+	return `"$LARK_CLI_PATH"`
+}
+
 func multicaCLICommand() string {
 	if runtimeGOOS == "windows" {
 		return `& "$env:MULTICA_CLI_PATH"`
@@ -204,6 +211,8 @@ func BuildConnectedAppsBlock(apps []runtimeapps.ConnectedApp) string {
 	remote := false
 	hasMCP := false
 	hasCLI := false
+	cliNotConnected := false
+	cliProxyUnavailable := false
 	hasMissingCLIBinary := false
 	for _, app := range apps {
 		serverName := sanitizeBriefCodeToken(app.ServerName)
@@ -234,7 +243,12 @@ func BuildConnectedAppsBlock(apps []runtimeapps.ConnectedApp) string {
 		}
 		if app.Provider == "multica_cli" {
 			hasCLI = true
-			if app.CLIBinaryMissing {
+			switch {
+			case app.AccountStatus == "not_connected":
+				cliNotConnected = true
+			case app.CLIProxyUnavailable:
+				cliProxyUnavailable = true
+			case app.CLIBinaryMissing:
 				hasMissingCLIBinary = true
 			}
 			fmt.Fprintf(&lines, "- %s (`%s`) via CLI `%s`%s\n", name, toolkitSlug, serverName, gatewayAppDetail(app))
@@ -268,13 +282,25 @@ func BuildConnectedAppsBlock(apps []runtimeapps.ConnectedApp) string {
 			"For a `not connected` account, call `apps_request_connection` on `multica_apps` and end your turn.\n")
 	}
 	if hasCLI {
-		if hasMissingCLIBinary {
+		// Print an invocation only when the sidecar and the verified binary
+		// are both ready; every other state says why the CLI is unusable and
+		// never points at an unverified `lark-cli` on PATH.
+		switch {
+		case cliNotConnected:
+			b.WriteString("The `lark-cli` account is not connected, so the CLI is not set up in this run. Call `apps_request_connection` on `multica_apps` and end your turn. Do not run `lark-cli` from `PATH`.\n")
+		case cliProxyUnavailable:
+			b.WriteString("`lark-cli` is unavailable in this run: Multica could not start its authentication proxy. Do not run `lark-cli` from `PATH`; report that Feishu / Lark is unavailable in this run.\n")
+		case hasMissingCLIBinary:
 			b.WriteString("Note: a compatible official `lark-cli` (`>= v1.0.46`) was not detected and could not be downloaded automatically on this runtime host (network may be restricted). Do NOT invoke an unverified `lark-cli` from `PATH`. Ask the user to retry installation from the Feishu app / Runtime page, run `multica daemon ensure-lark-cli` (optionally with `MULTICA_LARK_CLI_DOWNLOAD_BASE_URL`), or set `MULTICA_LARK_CLI_PATH` to a compatible `>= v1.0.46` binary.\n")
-		} else {
-			b.WriteString("For CLI apps (`lark-cli`), invoke `\"$LARK_CLI_PATH\"` in your shell (always using the verified `$LARK_CLI_PATH` instead of `PATH`) — Multica pre-configures proxy authentication and enforces workspace policies automatically (inspect built-in usage guides with `\"$LARK_CLI_PATH\" skills list` / `\"$LARK_CLI_PATH\" skills read <skill>`). " +
-				"Do not run `lark-cli config`, `lark-cli auth`, or `lark-cli event +subscribe`. " +
-				"If the account shows `not connected`, sign-in expired, or a call reports missing scopes, call `apps_request_connection` on `multica_apps` (passing `scopes` when requesting additional permissions) and end your turn.\n")
+		default:
+			cmd := larkCLICommand()
+			fmt.Fprintf(&b, "For CLI apps (`lark-cli`), invoke only the verified `%s` in your shell, never `lark-cli` from `PATH`. Multica pre-configures proxy authentication and enforces workspace policies. Inspect built-in usage guides with `%s skills list` / `%s skills read <skill>`. ", cmd, cmd, cmd)
+			if runtimeGOOS == "windows" {
+				b.WriteString("These invocations use PowerShell; in Git Bash, use `\"$LARK_CLI_PATH\"` with the same arguments. ")
+			}
+			b.WriteString("If sign-in has expired or a call reports missing scopes, call `apps_request_connection` on `multica_apps` (passing `scopes` when requesting additional permissions) and end your turn.\n")
 		}
+		b.WriteString("Do not run `lark-cli config`, `lark-cli auth`, or `lark-cli event +subscribe`.\n")
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -1054,7 +1080,7 @@ func writeMentions(b *strings.Builder, docsEnabled bool, kind taskKind) {
 	// issue brief separately covers requests for a concrete next action.
 	b.WriteString("A mention pulls someone into work they are not doing yet. Escalate to a human owner, hand another agent a concrete next step, or loop someone in because the user asked. For updates alone, followers already see your comment and completion notifications are platform-owned. Crediting a decision or citing someone's earlier point is prose about them, not work for them. The link form dispatches whoever it names, so a reference stays plain text. A thank-you / sign-off / FYI mention of another agent starts a paid run whose only possible reply is another courtesy. Silence ends conversations.\n\n")
 	if kind == kindIssue {
-		b.WriteString("Before posting, ask who needs to act next. A notification or thread reply alone does not restart the delegating agent. If another agent must act, use the mention link for that agent and name the next step unless a squad rule or wakeup already covers it. Check the dispatch result for intended handoffs. Saving a comment alone does not guarantee delivery. If the result itself finishes the work, stop there.\n\n")
+		b.WriteString("Before posting, ask who needs to act next. A notification or thread reply alone does not restart the delegating agent. If another agent must act and no workflow handoff, assignment, squad rule, or wakeup already covers the next step, use the mention link for that agent and name that step. Check the dispatch result for intended handoffs. Saving a comment alone does not guarantee delivery. If the result itself finishes the work, stop there.\n\n")
 	}
 }
 
@@ -1186,7 +1212,7 @@ func writeOutput(b *strings.Builder, kind taskKind, ctx TaskContextForEnv) {
 		} else {
 			b.WriteString("⚠️ **Final results MUST be delivered via `multica issue comment add`.** The user does NOT see your terminal output or run logs — only comments on the issue.\n\n")
 		}
-		b.WriteString("**Post only your final result, before this turn exits — one comment, or one reply per thread when the per-turn message lists several threads.** Do NOT post progress updates or plans along the way. Only a scheduled wakeup check whose `[WAKEUP]` block offers `multica issue wakeup checkin` may check in instead of commenting, when it found nothing that needs a reply.\n\n")
+		b.WriteString("**Post only your final result, before this turn exits — one comment, or one reply per thread when the per-turn message lists several threads.** One exception: if a mention link in your comment was wrong (malformed, or a UUID not on the roster) and that agent still needs to act, post one follow-up in the same thread with only the corrected mention; a blocked target is reported with its `reason_code`, never mentioned again. Do NOT post progress updates or plans along the way. Only a scheduled wakeup check whose `[WAKEUP]` block offers `multica issue wakeup checkin` may check in instead of commenting, when it found nothing that needs a reply.\n\n")
 		b.WriteString("Keep comments concise and natural — state the outcome, not the process.\n\n")
 		b.WriteString("**Delivering files here:** pass `--attachment <path>` to `multica issue comment add` (repeatable) — the only way a screenshot or artifact reaches the reader.\n")
 		writeInlineBlocksPolicy(b)
