@@ -2556,6 +2556,8 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     ...projectDetailOptions(wsId, issueProjectId ?? ""),
     enabled: !!issueProjectId,
   });
+  const childIssuesEnabled = !!issue;
+  const childIssuesWereEnabled = useRef(childIssuesEnabled);
   const {
     data: childIssues = [],
     isSuccess: childIssuesLoaded,
@@ -2566,11 +2568,19 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     isStale: childIssuesOutdated,
   } = useQuery({
     ...childIssuesOptions(wsId, id),
-    enabled: !!issue,
+    enabled: childIssuesEnabled,
   });
+  // A disabled observer can become active after the issue loads with a fresh
+  // cached list. Revalidate on that transition and reuse any in-flight fetch.
+  useEffect(() => {
+    if (childIssuesEnabled && !childIssuesWereEnabled.current) {
+      void refetchChildIssues({ cancelRefetch: false });
+    }
+    childIssuesWereEnabled.current = childIssuesEnabled;
+  }, [childIssuesEnabled, refetchChildIssues]);
+
   // Whether this issue has sub-issues, as opposed to "we have not looked yet".
-  // childIssuesOptions sets refetchOnMount: "always", so a cached snapshot is
-  // re-fetched on every mount and isSuccess alone still describes the previous
+  // While a cached snapshot is revalidated, isSuccess alone describes the previous
   // visit. The unsubscribe control below picks a different server write from
   // this answer, so a defaulted or stale empty array must not count as "no
   // sub-issues" (MUL-5714). Nor may a list that a sub-issue created
