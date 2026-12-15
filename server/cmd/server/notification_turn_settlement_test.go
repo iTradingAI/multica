@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/dbreader"
 	"github.com/multica-ai/multica/server/internal/events"
@@ -817,9 +818,25 @@ func (r fakeReplica) Query(context.Context, string, ...any) (pgx.Rows, error) {
 
 func (r fakeReplica) QueryRow(context.Context, string, ...any) pgx.Row { return fakeReplicaRow(r) }
 
-func (r fakeReplica) Begin(context.Context) (pgx.Tx, error) {
-	return nil, errors.New("fakeReplica: unexpected Begin")
+func (r fakeReplica) Begin(context.Context) (pgx.Tx, error) { return fakeReplicaTx{r: r}, nil }
+
+// fakeReplicaTx answers the active-work check inside its own transaction the
+// way fakeReplica does. Other pgx.Tx methods are not used and would panic.
+type fakeReplicaTx struct {
+	pgx.Tx
+	r fakeReplica
 }
+
+func (tx fakeReplicaTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (tx fakeReplicaTx) QueryRow(context.Context, string, ...any) pgx.Row {
+	return fakeReplicaRow(tx.r)
+}
+
+func (tx fakeReplicaTx) Commit(context.Context) error   { return nil }
+func (tx fakeReplicaTx) Rollback(context.Context) error { return nil }
 
 type fakeReplicaRow fakeReplica
 
@@ -831,15 +848,34 @@ func (r fakeReplicaRow) Scan(dest ...any) error {
 	return nil
 }
 
-type turnPrimaryWithActiveWorkError struct {
-	db.DBTX
+type turnPrimaryActiveWorkFailure struct {
+	t       *testing.T
+	issueID pgtype.UUID
+	faults  int
 }
 
-func (p turnPrimaryWithActiveWorkError) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	if strings.HasPrefix(sql, "-- name: IssueHasActiveWork ") {
-		return fakeReplicaRow{err: &pgconn.PgError{Code: "57014", Message: "fixture active-work timeout"}}
+func (f *turnPrimaryActiveWorkFailure) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if !strings.HasPrefix(data.SQL, "-- name: IssueHasActiveWork ") || len(data.Args) == 0 || data.Args[0] != f.issueID {
+		return ctx
 	}
-	return p.DBTX.QueryRow(ctx, sql, args...)
+	if state := conn.PgConn().TxStatus(); state != 'T' {
+		f.t.Errorf("expected an active transaction for the primary check, got %q", state)
+		return ctx
+	}
+
+	// Abort only this fixture's active-work transaction. Execute directly on
+	// PgConn to avoid tracing the injector itself or changing shared tables.
+	_, err := conn.PgConn().Exec(ctx, "SELECT 1 / 0").ReadAll()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22012" {
+		f.t.Errorf("expected the injected division by zero, got %v", err)
+	} else {
+		f.faults++
+	}
+	return ctx
+}
+
+func (*turnPrimaryActiveWorkFailure) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
 }
 
 func TestTurnSettlement_PrimaryCheckErrorKeepsTurnPending(t *testing.T) {
@@ -853,24 +889,99 @@ func TestTurnSettlement_PrimaryCheckErrorKeepsTurnPending(t *testing.T) {
 	if before.pending == "" {
 		t.Fatal("fixture did not record the pending turn")
 	}
-	unavailable := db.New(turnPrimaryWithActiveWorkError{testPool})
-	settleCompletedTask(t.Context(), testPool, unavailable, bus, complete)
+	issueUUID, err := util.ParseUUID(issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := &turnPrimaryActiveWorkFailure{t: t, issueID: issueUUID}
+	config := testPool.Config()
+	config.ConnConfig.Tracer = failure
+	unavailable, err := pgxpool.NewWithConfig(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(unavailable.Close)
+
+	primary := db.New(testPool)
+	settleCompletedTask(t.Context(), unavailable, primary, bus, complete)
+	if failure.faults != 1 {
+		t.Fatalf("completion hit the primary active-work fault %d times, want 1", failure.faults)
+	}
 	if len(issueUnreadRows(t, issue)) != 1 || countInboxRowsByType(t, testUserID, issue, "new_comment") != 0 {
 		t.Fatal("an authorized completion with an unavailable active-work check must only mark unread")
 	}
+	if got := readTurnDeletionCursor(t, issue); got != before {
+		t.Fatalf("completion with a failed primary check changed the pending turn: %+v", got)
+	}
 
-	primary := db.New(testPool)
 	reads := dbreader.New(primary, fakeReplica{}, nil)
-	if _, err := sweepPendingIssueNotifications(t.Context(), testPool, unavailable, reads, bus, time.Now()); err != nil {
+	if _, err := sweepPendingIssueNotifications(t.Context(), unavailable, primary, reads, bus, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	if failure.faults != 2 {
+		t.Fatalf("completion and sweep hit the primary active-work fault %d times, want 2", failure.faults)
 	}
 	if got := readTurnDeletionCursor(t, issue); got != before {
 		t.Fatalf("failed primary confirmation changed the pending turn: %+v", got)
 	}
-	if _, err := sweepPendingIssueNotifications(t.Context(), testPool, primary, reads, bus, time.Now()); err != nil {
-		t.Fatal(err)
+	if got := countInboxRowsByType(t, testUserID, issue, "new_comment"); got != 0 {
+		t.Fatalf("sweep delivered %d notifications before primary recovered, want 0", got)
+	}
+
+	for i := 0; i < 2; i++ {
+		if _, err := sweepPendingIssueNotifications(t.Context(), testPool, primary, reads, bus, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := countInboxRowsByType(t, testUserID, issue, "new_comment"); got != 1 {
+			t.Fatalf("recovery sweep %d left %d delivered notifications, want 1", i+1, got)
+		}
 	}
 	if got := readTurnDeletionCursor(t, issue); got.pending != "" || got.settled != before.pending {
 		t.Fatalf("sweep did not settle the turn after recovery: %+v", got)
+	}
+}
+
+// IssueHasActiveWork is expensive to plan, and plan_cache_mode = auto can keep
+// choosing a fresh custom plan for it on every call (MUL-11205). The helper
+// must reuse one generic plan per connection from the first call and must not
+// leave the forced mode on the connection.
+func TestIssueHasActiveWorkReusesGenericPlan(t *testing.T) {
+	if testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := t.Context()
+	// A dedicated connection starts with an empty statement cache, so the
+	// plan counters below belong to these calls only.
+	conn, err := pgx.ConnectConfig(ctx, testPool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer conn.Close(context.Background())
+
+	const calls = 8
+	for i := 0; i < calls; i++ {
+		params := db.IssueHasActiveWorkParams{IssueID: dbid.NewV7()}
+		if active, err := issueHasActiveWork(ctx, conn, params); err != nil || active {
+			t.Fatalf("call %d: active=%v err=%v, want idle for an unknown issue", i, active, err)
+		}
+	}
+
+	var genericPlans, customPlans int64
+	if err := conn.QueryRow(ctx, `
+		SELECT generic_plans, custom_plans FROM pg_prepared_statements
+		WHERE statement LIKE '-- name: IssueHasActiveWork %'
+	`).Scan(&genericPlans, &customPlans); err != nil {
+		t.Fatalf("read plan counters: %v", err)
+	}
+	if customPlans != 0 || genericPlans != calls {
+		t.Fatalf("plans: generic=%d custom=%d, want generic=%d custom=0", genericPlans, customPlans, calls)
+	}
+
+	var mode string
+	if err := conn.QueryRow(ctx, `SHOW plan_cache_mode`).Scan(&mode); err != nil {
+		t.Fatalf("show plan_cache_mode: %v", err)
+	}
+	if mode != "auto" {
+		t.Fatalf("plan_cache_mode leaked past the transaction: %q", mode)
 	}
 }

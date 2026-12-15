@@ -916,7 +916,7 @@ func TestConnectedAppsBlockCLIAppUsesShellSidecar(t *testing.T) {
 	}})
 	for _, want := range []string{
 		"- Feishu / Lark (`feishu`) via CLI `lark-cli` — account of the person who triggered this run, can write",
-		"lark-cli skills list",
+		"\"$LARK_CLI_PATH\" skills list",
 		"Do not run `lark-cli config`, `lark-cli auth`, or `lark-cli event +subscribe`.",
 		"apps_request_connection",
 	} {
@@ -924,8 +924,14 @@ func TestConnectedAppsBlockCLIAppUsesShellSidecar(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, block)
 		}
 	}
-	if strings.Contains(block, "was not detected on this runtime host") {
+	if strings.Contains(block, "${LARK_CLI_PATH:-lark-cli}") {
+		t.Errorf("must not fall back to unverified PATH lark-cli:\n%s", block)
+	}
+	if strings.Contains(block, "was not detected and could not be downloaded") {
 		t.Errorf("unexpected missing-binary note when binary is present:\n%s", block)
+	}
+	if !strings.Contains(block, "LARK_CLI_PATH") {
+		t.Errorf("expected LARK_CLI_PATH guidance in\n%s", block)
 	}
 
 	missingBlock := BuildConnectedAppsBlock([]runtimeapps.ConnectedApp{{
@@ -933,8 +939,52 @@ func TestConnectedAppsBlockCLIAppUsesShellSidecar(t *testing.T) {
 		AccountScope: "personal", Level: "write", AccountStatus: "connected",
 		CLIBrand: "feishu", CLIAppID: "cli_abc", CLIBinaryMissing: true,
 	}})
-	if !strings.Contains(missingBlock, "-tags authsidecar") || !strings.Contains(missingBlock, "MULTICA_LARK_CLI_PATH") {
+	if !strings.Contains(missingBlock, "multica daemon ensure-lark-cli") || !strings.Contains(missingBlock, "MULTICA_LARK_CLI_PATH") {
 		t.Errorf("missing binary guidance absent:\n%s", missingBlock)
+	}
+	if !strings.Contains(missingBlock, "Do NOT invoke an unverified `lark-cli` from `PATH`") {
+		t.Errorf("missing binary guidance must forbid unverified PATH fallback:\n%s", missingBlock)
+	}
+	if strings.Contains(missingBlock, "\"$LARK_CLI_PATH\" skills list") {
+		t.Errorf("missing binary block must not instruct invoking $LARK_CLI_PATH:\n%s", missingBlock)
+	}
+}
+
+// Each app line names its own channel, so the MCP instruction must not read
+// as a blanket rule when a CLI app is listed next to MCP apps (MUL-11232).
+func TestConnectedAppsBlockScopesChannelInstructionPerApp(t *testing.T) {
+	t.Parallel()
+	gmail := runtimeapps.ConnectedApp{Provider: "multica", ServerName: "multica_apps", ToolkitSlug: "gmail"}
+	notion := runtimeapps.ConnectedApp{Provider: "composio", ServerName: "composio", ToolkitSlug: "notion"}
+	feishu := runtimeapps.ConnectedApp{Provider: "multica_cli", ServerName: "lark-cli", ToolkitSlug: "feishu"}
+	const (
+		blanket = "Use the listed MCP server when the task asks to read or act in one of these apps."
+		scoped  = "For an app listed via MCP server, use that server when the task asks to read or act in it. For an app listed via CLI, follow the CLI instructions below."
+		cliHint = "\"$LARK_CLI_PATH\" skills list"
+	)
+	cases := []struct {
+		name     string
+		apps     []runtimeapps.ConnectedApp
+		want     []string
+		mustSkip []string
+	}{
+		{"cli only", []runtimeapps.ConnectedApp{feishu}, []string{cliHint}, []string{blanket, scoped}},
+		{"mcp only", []runtimeapps.ConnectedApp{gmail}, []string{blanket}, []string{scoped, cliHint}},
+		{"gateway and cli", []runtimeapps.ConnectedApp{gmail, feishu}, []string{scoped, cliHint, "apps_run_tool"}, []string{blanket}},
+		{"plain mcp and cli", []runtimeapps.ConnectedApp{notion, feishu}, []string{scoped, cliHint}, []string{blanket}},
+	}
+	for _, tc := range cases {
+		block := BuildConnectedAppsBlock(tc.apps)
+		for _, want := range tc.want {
+			if !strings.Contains(block, want) {
+				t.Errorf("%s: missing %q in\n%s", tc.name, want, block)
+			}
+		}
+		for _, skip := range tc.mustSkip {
+			if strings.Contains(block, skip) {
+				t.Errorf("%s: unexpected %q in\n%s", tc.name, skip, block)
+			}
+		}
 	}
 }
 
@@ -2729,7 +2779,7 @@ func TestDocCommentBriefDeliversIntoDiscussion(t *testing.T) {
 	}
 	// "Read the doc and the whole discussion" lives only in the per-turn
 	// message, whose read steps carry the doc and discussion IDs.
-	for _, unwanted := range []string{"Final results MUST be delivered via `multica issue comment add`", "## Sub-issue Creation", "## Comment Formatting", "Read the doc and the whole discussion"} {
+	for _, unwanted := range []string{"Final results MUST be delivered via `multica issue comment add`", "## Sub-issue Creation", "## Comment Formatting", "Read the doc and the whole discussion", "thread reply alone does not restart"} {
 		if strings.Contains(brief, unwanted) {
 			t.Fatalf("doc brief must not contain %q", unwanted)
 		}
