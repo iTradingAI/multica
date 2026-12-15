@@ -83,6 +83,14 @@ multica login
 
 Opens your browser for OAuth authentication, creates a 90-day personal access token, and auto-configures your workspaces.
 
+### Remote Login (no browser on this machine)
+
+```bash
+multica login --remote
+```
+
+For SSH sessions, containers, and cloud VMs, where the browser cannot reach a localhost callback. The CLI prints a URL; open it in a browser on any device, sign in, approve, and paste the one-time code the page shows back into the terminal. The code is bound to a PKCE challenge from that CLI run, so only that CLI can redeem it; it works once and expires after 5 minutes. `multica setup` accepts `--remote` too.
+
 ### Token Login
 
 ```bash
@@ -1039,7 +1047,7 @@ multica project list --output json
 multica project list --archived
 ```
 
-Available filters: `--status`, `--archived` (only archived projects; they are hidden by default).
+Available filters and options: `--status`, `--priority`, `--lead` (repeatable or comma-separated; `--lead` accepts a member or agent name, `me`, or `none`), `--search`, `--archived` (only archived projects; they are hidden by default), `--sort` (`name`, `priority`, `status`, `progress`, `start_date`, `due_date`, `created_at` default, or `last_activity_at`), `--direction` (`asc` or `desc`), `--limit` (`1`–`200`), `--offset`, and `--full-id`.
 
 ### Get Project
 
@@ -1098,7 +1106,7 @@ the issue (`issue_identifier`, `issue_title`, `issue_status`), the actor and the
 multica project create --title "2026 Week 16 Sprint" --icon "🏃" --lead "Lambda"
 ```
 
-Flags: `--title` (required), `--description`, `--status`, `--icon`, `--lead`, `--start-date`, `--due-date`. Dates are calendar days (`YYYY-MM-DD`).
+Flags: `--title` (required), `--description`, `--status`, `--icon`, `--lead`, `--workflow` (UUID, unique ID prefix, exact name, or `default`; omitted or `default` uses the workspace default, and invalid or ambiguous references fail before creation), `--start-date`, `--due-date`, `--repo` (repeatable `github_repo` URL), `--visibility` (`workspace` default or `private`), and `--member` (repeatable with `--visibility private`; name, email, or user ID). Dates are calendar days (`YYYY-MM-DD`).
 
 ### Update Project
 
@@ -1108,7 +1116,7 @@ multica project update <id> --lead "Lambda"
 multica project update <id> --due-date 2026-04-15
 ```
 
-Flags: `--title`, `--description`, `--status`, `--icon`, `--lead`, `--start-date`, `--due-date`. For the date flags, pass an empty string (e.g. `--start-date ""`) to clear the date.
+Flags: `--title`, `--description`, `--status`, `--icon`, `--lead`, `--start-date`, `--due-date`, `--visibility` (`workspace` or `private`), and `--member` (repeatable with `--visibility private`; adds members whether the project is switching to private or already is). For the date flags, pass an empty string (e.g. `--start-date ""`) to clear the date.
 
 ### Change Status
 
