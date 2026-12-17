@@ -722,7 +722,9 @@ func TestClaudeEventsAfterDoneAreHandledAsDetached(t *testing.T) {
 				// There is no OS process in this test.
 				p.closeOnce.Do(func() {})
 				ch := make(chan Message, 16)
-				turn := &claudeTurn{backend: &claudeBackend{cfg: Config{Logger: logger}}, proc: p, msgCh: ch, coalescer: newClaudeStreamCoalescer(ch, nil), resultCh: make(chan struct{}), ownCommandStarted: true, supplements: newClaudeSupplementSession(t.Context())}
+				_, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				turn := &claudeTurn{cancel: cancel, backend: &claudeBackend{cfg: Config{Logger: logger}}, proc: p, msgCh: ch, coalescer: newClaudeStreamCoalescer(ch, nil), resultCh: make(chan struct{}), ownCommandStarted: true, supplements: newClaudeSupplementSession(t.Context())}
 				p.setActiveTurn(turn)
 				p.route(claudeSDKMessage{Type: "system", Subtype: "session_state_changed", State: "running"})
 				p.route(claudeSDKMessage{Type: "result", Subtype: "success", ResultText: "original", SessionID: "s"})

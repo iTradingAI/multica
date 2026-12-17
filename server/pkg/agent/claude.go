@@ -273,6 +273,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// pendingAtStop is the background work still out when a cancel or
 		// timeout stops the process; stopping it ends that work.
 		pendingAtStop := ""
+		controlReplyPendingAtStop := false
 		select {
 		case <-resultSeen:
 			endedAtDone = true
@@ -280,6 +281,9 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		case <-runCtx.Done():
 			cancelledOrTimedOut = true
 			pendingAtStop = turn.backgroundPending()
+			turn.controlMu.Lock()
+			controlReplyPendingAtStop = turn.pendingControls > 0
+			turn.controlMu.Unlock()
 			proc.terminate()
 			<-proc.procDone
 		}
@@ -291,6 +295,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		turn.mu.Lock()
 		turn.coalescer.flushAll()
 		sawResult := turn.sawResult
+		turnDone := turn.done
 		resultIsError := turn.resultIsError
 		terminalReasonError := turn.terminalReasonError
 		sawAsyncLaunch := turn.sawAsyncLaunch
@@ -407,6 +412,12 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			// turn with tasks still running. Its answer is not the final one.
 			completionGuardError = "claude ended before the background work it started reported back (" + backgroundPending + ")"
 		}
+		// An interim result cannot hide a caller cancel or timeout while
+		// background work or a broken control reply is still settling.
+		sawTerminalResult := sawResult
+		if runErr != nil && (!turnDone || pendingAtStop != "" || controlReplyPendingAtStop || writeErr != nil || turn.internalCancel.Load()) {
+			sawTerminalResult = false
+		}
 		finalStatus, finalOutput, finalError := finalizeStreamResult(
 			"claude",
 			timeout,
@@ -417,7 +428,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			streamTerminalState{
 				lastAssistantText:   lastAssistantText,
 				finalResultText:     finalResultText,
-				sawResult:           sawResult,
+				sawResult:           sawTerminalResult,
 				resultIsError:       resultIsError,
 				scanErr:             scanErr,
 				terminalReasonError: terminalReasonError,
