@@ -273,7 +273,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// pendingAtStop is the background work still out when a cancel or
 		// timeout stops the process; stopping it ends that work.
 		pendingAtStop := ""
-		controlReplyPendingAtStop := false
+		internalFailureAtStop := false
 		select {
 		case <-resultSeen:
 			endedAtDone = true
@@ -281,9 +281,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		case <-runCtx.Done():
 			cancelledOrTimedOut = true
 			pendingAtStop = turn.backgroundPending()
-			turn.controlMu.Lock()
-			controlReplyPendingAtStop = turn.pendingControls > 0
-			turn.controlMu.Unlock()
+			internalFailureAtStop = turn.internalCancel.Load()
 			proc.terminate()
 			<-proc.procDone
 		}
@@ -412,10 +410,13 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			// turn with tasks still running. Its answer is not the final one.
 			completionGuardError = "claude ended before the background work it started reported back (" + backgroundPending + ")"
 		}
-		// An interim result cannot hide a caller cancel or timeout while
-		// background work or a broken control reply is still settling.
+		// An interim result cannot hide a cancel or timeout while background
+		// work is still outstanding. Also honor a caller stop during cleanup
+		// of an already-failed control write. Replies merely pending when a
+		// completed turn is canceled are part of teardown.
+		controlFailureInCleanup := writeErr != nil && (internalFailureAtStop || endedAtDone && turn.internalCancel.Load())
 		sawTerminalResult := sawResult
-		if runErr != nil && (!turnDone || pendingAtStop != "" || controlReplyPendingAtStop || writeErr != nil || turn.internalCancel.Load()) {
+		if runErr != nil && (!turnDone || pendingAtStop != "" || controlFailureInCleanup) {
 			sawTerminalResult = false
 		}
 		finalStatus, finalOutput, finalError := finalizeStreamResult(

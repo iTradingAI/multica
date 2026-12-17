@@ -748,8 +748,9 @@ func TestClaudeBrokenPipeAfterResultKeepsResult(t *testing.T) {
 	}
 }
 
-// A parent cancel while a reply is blocked is still reported as a cancel.
-func TestClaudeBrokenPipeAfterResultParentCancelAborts(t *testing.T) {
+// Once the terminal answer is delivered, a parent cancel can stop the
+// child even if it has yet to read an earlier control reply.
+func TestClaudeBlockedReplyAfterResultParentCancelKeepsResult(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -769,8 +770,8 @@ func TestClaudeBrokenPipeAfterResultParentCancelAborts(t *testing.T) {
 			cancel()
 		}
 	}
-	if result := <-session.Result; result.Status != "aborted" {
-		t.Fatalf("result = %+v, want aborted", result)
+	if result := <-session.Result; result.Status != "completed" || result.Output != "done" || result.Error != "" {
+		t.Fatalf("result = %+v, want the completed result", result)
 	}
 }
 
