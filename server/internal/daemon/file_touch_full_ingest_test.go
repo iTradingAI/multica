@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,6 +54,13 @@ func TestFileEvidenceNormalClaimIngest(t *testing.T) {
 	for _, mode := range []string{"single", "batch"} {
 		t.Run(mode, func(t *testing.T) { testPathIntegrityFullIngest(t, mode) })
 	}
+}
+
+type unwatchedFixtureTranscript struct{}
+
+func (unwatchedFixtureTranscript) Watch(context.Context, string) error { return nil }
+func (unwatchedFixtureTranscript) Watched(context.Context, string) (bool, error) {
+	return false, nil
 }
 
 func testPathIntegrityFullIngest(t *testing.T, mode string) {
@@ -126,6 +134,7 @@ func testPathIntegrityFullIngest(t *testing.T, mode string) {
 	})
 	queries := db.New(pool)
 	h := handler.New(queries, pool, nil, events.New(), nil, nil, nil, nil, handler.Config{})
+	h.TaskTranscriptWatch = unwatchedFixtureTranscript{}
 	router := chi.NewRouter()
 	router.Use(middleware.DaemonAuth(queries, nil, nil))
 	router.Post("/api/daemon/register", h.DaemonRegister)
@@ -134,7 +143,24 @@ func testPathIntegrityFullIngest(t *testing.T, mode string) {
 	router.Post("/api/daemon/tasks/{taskId}/start", h.StartTask)
 	router.Post("/api/daemon/tasks/{taskId}/file-executions", h.RegisterTaskFileExecution)
 	router.Post("/api/daemon/tasks/{taskId}/messages", h.ReportTaskMessages)
-	server := httptest.NewServer(router)
+	var loseNextAcknowledgment atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/messages") || !loseNextAcknowledgment.Swap(false) {
+			router.ServeHTTP(w, r)
+			return
+		}
+		committed := httptest.NewRecorder()
+		router.ServeHTTP(committed, r)
+		if committed.Code != http.StatusOK {
+			t.Errorf("batch was not committed before dropping the acknowledgment: %d", committed.Code)
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
 	t.Cleanup(server.Close)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client := NewClient(server.URL)
@@ -231,7 +257,7 @@ func testPathIntegrityFullIngest(t *testing.T, mode string) {
 	// An old daemon reports the unsafe input without protection or proof. It
 	// still enters the transcript, but must not join the independent valid file.
 	old := TaskMessageData{Seq: 100, Type: "tool_use", Tool: "Write", CallID: uuid.NewString(), Input: map[string]any{"file_path": "safe\x00.txt"}, CreatedAt: time.Now()}
-	if err = client.ReportTaskMessages(ctx, task, []TaskMessageData{old}); err != nil {
+	if _, err = client.ReportTaskMessages(ctx, task, []TaskMessageData{old}, 0); err != nil {
 		t.Fatal(err)
 	}
 	wantUnknown := 2
@@ -250,15 +276,35 @@ func testPathIntegrityFullIngest(t *testing.T, mode string) {
 		if forged.FileExecutionID == "" {
 			t.Fatal("normal execution registration did not persist its association")
 		}
-		if err = client.ReportTaskMessages(ctx, task, []TaskMessageData{forged}); err != nil {
+		if _, err = client.ReportTaskMessages(ctx, task, []TaskMessageData{forged}, 0); err != nil {
 			t.Fatal(err)
+		}
+		// The handler persists the first request before its connection closes.
+		// Retry the same key with the same authority and check there is one row.
+		retryBatch := []TaskMessageData{{Seq: 103, Type: "text", Content: "ack loss fixture", IdempotencyKey: uuid.NewString(), CreatedAt: time.Now()}}
+		loseNextAcknowledgment.Store(true)
+		if _, err = client.ReportTaskMessagesWithFileEvidence(ctx, task, credential, retryBatch, time.Second); err == nil {
+			t.Fatal("lost acknowledgment was treated as a successful report")
+		}
+		var count int
+		q := "SELECT count(*) FROM task_message WHERE task_id=$1 AND content=$2"
+		if err = pool.QueryRow(ctx, q, task, retryBatch[0].Content).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("first request must commit once before retry: count=%d, err=%v", count, err)
+		}
+		next, reportErr := client.ReportTaskMessagesWithFileEvidence(ctx, task, credential, retryBatch, time.Second)
+		if reportErr != nil || next != handler.DefaultTaskMessageSlowFlushInterval {
+			t.Fatalf("evidence retry must read the server interval: interval=%v, err=%v", next, reportErr)
+		}
+		if err = pool.QueryRow(ctx, q, task, retryBatch[0].Content).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("retry duplicated the committed row: count=%d, err=%v", count, err)
 		}
 		if _, err = pool.Exec(ctx, `UPDATE daemon_token SET expires_at=now()-interval '1 minute' WHERE token_hash=$1 AND workspace_id=$2 AND daemon_id=$3`, auth.HashToken(credential), workspace, daemon); err != nil {
 			t.Fatal(err)
 		}
 		forged.Seq, forged.CallID = 102, uuid.NewString()
-		if err = client.ReportTaskMessagesWithFileEvidence(ctx, task, credential, []TaskMessageData{forged}); err != nil {
-			t.Fatal("expired evidence credential lost the ordinary transcript")
+		next, reportErr = client.ReportTaskMessagesWithFileEvidence(ctx, task, credential, []TaskMessageData{forged}, time.Second)
+		if reportErr != nil || next != handler.DefaultTaskMessageSlowFlushInterval {
+			t.Fatalf("fallback must preserve the transcript and read the server interval: interval=%v, err=%v", next, reportErr)
 		}
 		wantUnknown += 2
 	}

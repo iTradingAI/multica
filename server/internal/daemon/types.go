@@ -299,6 +299,10 @@ type AgentData struct {
 	// daemon decodes provider-specific fields (e.g. openclaw mode +
 	// gateway endpoint, see issue #3260); other backends ignore it.
 	RuntimeConfig json.RawMessage `json:"runtime_config,omitempty"`
+	// AppsOverlayMerged reports that the server merged the Connected Apps
+	// overlay into McpConfig; McpConfigWithoutApps is McpConfig without it.
+	AppsOverlayMerged    bool            `json:"apps_overlay_merged,omitempty"`
+	McpConfigWithoutApps json.RawMessage `json:"mcp_config_without_apps,omitempty"`
 }
 
 // DisabledRuntimeSkillData is the task-wire identity of one runtime-local
@@ -362,6 +366,7 @@ type TaskUsageEntry struct {
 	// server then leaves the column NULL and the client estimates from the
 	// pricing table instead. See agent.TokenUsage.CostUSDTicks.
 	CostUSDTicks int64 `json:"cost_usd_ticks,omitempty"`
+	QuotaRefused bool  `json:"quota_refused,omitempty"`
 }
 
 // TaskResult is the outcome of executing a task.
@@ -378,6 +383,9 @@ type TaskResult struct {
 	EnvRoot            string `json:"-"` // env root dir for writing GC metadata (not sent to server)
 	FailureReason      string `json:"-"` // classifier forwarded to FailTask on the blocked path; empty falls back to 'agent_error'
 	NoToolCallsStarted bool   `json:"-"` // positive evidence from the original prompt
+	// ProcessCleanupCheck is set when this daemon keeps checking the leftover
+	// processes of a cleanup_unconfirmed run (process_cleanup_watch.go).
+	ProcessCleanupCheck bool `json:"-"`
 	// SessionRolloutMissing is set when the daemon withheld this task's Codex
 	// session because its rollout was not in the store (MUL-5305). Forwarded to
 	// the terminal report so the server clears the resume pointer and flags the

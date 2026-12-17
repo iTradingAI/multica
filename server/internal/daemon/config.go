@@ -191,7 +191,9 @@ type Config struct {
 	// decision; an explicit pin overrides it so a desktop rewrite of the
 	// user's ~/.codex/config.toml cannot flip daemon tasks between sandbox
 	// tiers. Windows-only in effect. See execenv.WindowsSandboxPin.
-	CodexWindowsSandboxPin          execenv.WindowsSandboxPin
+	CodexWindowsSandboxPin execenv.WindowsSandboxPin
+	CodexInheritUserHooks  bool
+	CodexHooksEnvOverride  bool
 	// CodexTurnInterruptTimeout is the bounded grace period after cancellation
 	// for app-server to acknowledge turn/interrupt and emit turn/completed.
 	// Operators can tune it with MULTICA_CODEX_TURN_INTERRUPT_TIMEOUT using the
@@ -236,13 +238,14 @@ type Overrides struct {
 	// CodexWindowsSandbox carries an explicitly configured
 	// codex_windows_sandbox value (flag or config.json; the env var is read
 	// by LoadConfig itself). Empty = not overridden.
-	CodexWindowsSandbox string
-	MaxConcurrentTasks  int
-	DaemonID                       string
-	DeviceName                     string
-	RuntimeName                    string
-	Profile                        string // profile name (empty = default)
-	HealthPort                     int    // health check port (0 = use default)
+	CodexWindowsSandbox   string
+	CodexInheritUserHooks bool
+	MaxConcurrentTasks    int
+	DaemonID              string
+	DeviceName            string
+	RuntimeName           string
+	Profile               string // profile name (empty = default)
+	HealthPort            int    // health check port (0 = use default)
 	// AllowNoAgents is reserved for read-only local configuration probes. Daemon
 	// startup keeps the default false and still refuses to run with no agent CLI.
 	AllowNoAgents bool
@@ -741,6 +744,10 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		autoReloadEnabled = false
 	}
 
+	inheritHooks, hooksOverride := lookupBoolEnv("MULTICA_CODEX_INHERIT_USER_HOOKS")
+	if !hooksOverride {
+		inheritHooks = overrides.CodexInheritUserHooks
+	}
 	return Config{
 		ServerBaseURL:                   serverBaseURL,
 		DaemonID:                        daemonID,
@@ -774,6 +781,8 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		AutoReloadEnabled:               autoReloadEnabled,
 		HealthPort:                      healthPort,
 		MaxConcurrentTasks:              maxConcurrentTasks,
+		CodexInheritUserHooks:           inheritHooks,
+		CodexHooksEnvOverride:           hooksOverride,
 		PollInterval:                    pollInterval,
 		WSClaimPollInterval:             wsClaimPollInterval,
 		HeartbeatInterval:               heartbeatInterval,

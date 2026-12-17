@@ -55,6 +55,9 @@ type HealthResponse struct {
 	// surfaced here so `daemon status` can say who manages the daemon instead
 	// of leaving the user to guess why a daemon they never started is running.
 	LaunchedBy string `json:"launched_by,omitempty"`
+	// Local Desktop settings only. Never include hook definitions or paths.
+	CodexInheritUserHooks bool `json:"codex_inherit_user_hooks"`
+	CodexHooksEnvOverride bool `json:"codex_hooks_env_override"`
 	// ActiveTaskCount remains the compatibility/safety count of every claimed
 	// handleTask lifecycle. The additive counters split actual provider
 	// execution from local-directory parking for throughput and diagnostics.
@@ -612,6 +615,8 @@ func (d *Daemon) healthHandler(startedAt time.Time) http.HandlerFunc {
 			ServerURL:             d.cfg.ServerBaseURL,
 			CLIVersion:            d.cfg.CLIVersion,
 			CLICommit:             d.cfg.CLICommit,
+			CodexInheritUserHooks: d.cfg.CodexInheritUserHooks,
+			CodexHooksEnvOverride: d.cfg.CodexHooksEnvOverride,
 			ActiveTaskCount:       d.activeTasks.Load(),
 			RunningTaskCount:      d.runningTasks.Load(),
 			ResourceWaitTaskCount: d.resourceWaitTasks.Load(),
@@ -826,7 +831,6 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			return
 		}
 		req.URL = registeredURL
-
 		if !req.Reference {
 			req.WorkDir = checkoutWorkDirOutsideOwnCheckout(r.Context(), taskRoot, authorizedWorkDir, d.repoCache.Lookup(req.WorkspaceID, req.URL))
 			if req.WorkDir != authorizedWorkDir {
@@ -995,17 +999,20 @@ func (d *Daemon) prepareAuthorizedCheckout(ctx context.Context, task activeRepoC
 		}
 	}
 
+	if gitIdentity != nil {
+		if _, ok := d.repoCache.(interface {
+			SyncContext(context.Context, string, []repocache.RepoInfo) error
+		}); !ok {
+			return ctx, "", nil, &checkoutRejection{http.StatusBadGateway, "repo cache does not support authenticated sync"}
+		}
+	}
 	// CA, shared hook state, and cache liveness are only touched after admission.
 	d.applyWorkspaceRepos(task.WorkspaceID, snapshot)
-	if d.repoCache.Lookup(task.WorkspaceID, registered) == "" {
-		if gitIdentity != nil {
-			if _, ok := d.repoCache.(interface {
-				SyncContext(context.Context, string, []repocache.RepoInfo) error
-			}); !ok {
-				return ctx, "", nil, errors.New("repo cache does not support authenticated sync")
-			}
-		}
+	if gitIdentity != nil || d.repoCache.Lookup(task.WorkspaceID, registered) == "" {
 		if err := d.syncWorkspaceReposContext(ctx, task.WorkspaceID, []RepoData{{URL: registered}}); err != nil {
+			if gitIdentity != nil {
+				return ctx, "", nil, checkoutTokenRejection(err)
+			}
 			return ctx, "", nil, fmt.Errorf("prepare repository cache: %w", err)
 		}
 		if d.repoCache.Lookup(task.WorkspaceID, registered) == "" {

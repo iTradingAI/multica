@@ -140,6 +140,18 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	"858_task_usage_task_covering_idx":              "idx_task_usage_task_covering",
+	"857_issue_child_event_parent_idx":              "idx_issue_child_event_parent",
+	"856_issue_child_event_child_idx":               "idx_issue_child_event_child",
+	"855_issue_unread_issue_idx":                    "idx_issue_unread_issue",
+	"854_task_supplement_issue_idx":                 "idx_task_supplement_issue",
+	"853_task_supplement_capability_issue_idx":      "idx_task_supplement_capability_issue",
+	"852_activity_log_status_changed_idx":           "idx_activity_log_status_changed",
+	"851_cli_login_code_consumed_idx":               "idx_cli_login_code_consumed",
+	"850_cli_login_code_unredeemed_expires_idx":     "idx_cli_login_code_unredeemed_expires",
+	"849_cli_login_code_user_idx":                   "idx_cli_login_code_user",
+	"848_cli_login_code_challenge_idx":              "idx_cli_login_code_challenge",
+	"844_agent_active_name_unique_idx":              "agent_workspace_active_name_unique",
 	"843_github_pr_check_run_incomplete_idx":        "idx_github_pull_request_check_run_incomplete",
 	"842_github_pr_open_draft_idx":                  "idx_github_pull_request_open_draft",
 	"840_issue_wakeup_pr_conflicts_index":           "idx_issue_wakeup_pr_conflicts_issue",
@@ -494,6 +506,7 @@ var concurrentIndexCleanups = map[string]string{
 // the retry, while a bare CREATE would stay wedged on "already exists"; both
 // cases need direction-specific cleanup before the rollback can retry safely.
 var concurrentDownIndexCleanups = map[string]string{
+	"846_agent_name_unique_rollback_idx":                    "agent_workspace_name_unique",
 	"805_project_folder_drop_workspace_name_idx":            "uq_project_folder_workspace_name",
 	"760_task_usage_hourly_drop_legacy_key":                 "uq_task_usage_hourly_key",
 	"761_task_usage_hourly_dirty_drop_legacy_key":           "uq_task_usage_hourly_dirty_key",

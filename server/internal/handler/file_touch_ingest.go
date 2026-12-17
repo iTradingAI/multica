@@ -162,7 +162,7 @@ SELECT EXISTS (SELECT 1 FROM eligible), EXISTS (SELECT 1 FROM inserted)`,
 	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
-func (h *Handler) terminalFileTouchProof(ctx context.Context, task db.AgentTaskQueue, ws string, msg TaskMessageRequest, beforeTool string, beforeInput map[string]any, lossless bool) (filetouch.Integrity, string, string) {
+func (h *Handler) terminalFileTouchProof(ctx context.Context, task db.GetTaskMessageReportTargetRow, ws string, msg TaskMessageRequest, beforeTool string, beforeInput map[string]any, lossless bool) (filetouch.Integrity, string, string) {
 	proof := filetouch.Integrity{}
 	if msg.PathIntegrity != nil {
 		proof = *msg.PathIntegrity
@@ -176,8 +176,9 @@ func (h *Handler) terminalFileTouchProof(ctx context.Context, task db.AgentTaskQ
 			var provider string
 			err = h.DB.QueryRow(ctx, `SELECT e.claim_snapshot->>'provider' FROM file_touch_execution e
    JOIN agent_runtime rt ON rt.id=e.runtime_id
+   JOIN agent_task_queue t ON t.id=e.task_id AND t.runtime_id=e.runtime_id
    WHERE e.id=$1 AND e.workspace_id=$2 AND e.task_id=$3 AND e.runtime_id=$4 AND e.daemon_id=$5
-   AND e.dispatched_at=$6 AND e.claim_snapshot=$7::jsonb AND rt.daemon_id=e.daemon_id`, id.String(), ws, uuidToString(task.ID), uuidToString(task.RuntimeID), daemon, task.DispatchedAt, task.FileClaimSnapshot).Scan(&provider)
+   AND e.dispatched_at=t.dispatched_at AND e.claim_snapshot=t.file_claim_snapshot AND rt.daemon_id=e.daemon_id`, id.String(), ws, uuidToString(task.ID), uuidToString(task.RuntimeID), daemon).Scan(&provider)
 			trusted = err == nil && provider == proof.Provider
 			if trusted {
 				executionID = id.String()

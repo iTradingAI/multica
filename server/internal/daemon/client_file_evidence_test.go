@@ -45,7 +45,7 @@ func TestFileEvidenceConcurrentTaskCredentialsStayLocal(t *testing.T) {
 				if err := client.RegisterTaskFileExecution(context.Background(), task, "mdt_"+task, filetouch.Execution{}); err != nil {
 					t.Error(err)
 				}
-				if err := client.ReportTaskMessagesWithFileEvidence(context.Background(), task, "mdt_"+task, []TaskMessageData{{Type: "tool_use", Tool: "Write", Input: map[string]any{"file_path": "safe.txt"}}}); err != nil {
+				if _, err := client.ReportTaskMessagesWithFileEvidence(context.Background(), task, "mdt_"+task, []TaskMessageData{{Type: "tool_use", Tool: "Write", Input: map[string]any{"file_path": "safe.txt"}}}, 0); err != nil {
 					t.Error(err)
 				}
 			}
@@ -183,7 +183,7 @@ func TestFileEvidenceExpiryKeepsTranscriptWithoutProof(t *testing.T) {
 	client := NewClient(server.URL)
 	client.SetToken("mul_normal")
 	original := []TaskMessageData{{Seq: 1, Type: "tool_use", Tool: "patch_apply", FileExecutionID: "execution", SourceEventID: "source", PathIntegrity: &filetouch.Integrity{ProofVersion: 1, Provider: "codex"}, Input: map[string]any{"changes": []any{map[string]any{"path": "safe.txt", "kind": "update"}}}, CreatedAt: time.Now()}}
-	if err := client.ReportTaskMessagesWithFileEvidence(context.Background(), "task", "mdt_expired", original); err != nil {
+	if _, err := client.ReportTaskMessagesWithFileEvidence(context.Background(), "task", "mdt_expired", original, 0); err != nil {
 		t.Fatal(err)
 	}
 	if attempts != 2 || original[0].FileExecutionID != "execution" || original[0].PathIntegrity == nil || original[0].Input["changes"].([]any)[0].(map[string]any)["path"] != "safe.txt" {

@@ -12,7 +12,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -524,6 +526,59 @@ func TestReportTaskMessagesIdempotencyIsTaskScoped(t *testing.T) {
 	defer mu.Unlock()
 	if published != 2 {
 		t.Fatalf("published %d events, want one per task", published)
+	}
+}
+
+func TestReportTaskMessagesRequiresCurrentFileEvidenceClaim(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+
+	const claim = `{"generation":1}`
+	daemonID := uuid.NewString()
+	runtimeID := dbfx.Runtime(t, "file evidence runtime", testutil.Cols{"daemon_id": daemonID})
+	actorID := dbfx.Agent(t, "file evidence agent", runtimeID)
+	issueID := dbfx.Issue(t, "file evidence issue")
+	dispatched := time.Now().UTC().Truncate(time.Microsecond)
+	taskID := dbfx.Task(t, actorID, testutil.Cols{
+		"issue_id": issueID, "runtime_id": runtimeID, "status": "running",
+		"dispatched_at": dispatched, "file_claim_snapshot": claim,
+	})
+	digest, err := auth.FileEvidenceClaimDigest([]byte(claim))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Hour)
+	credential, err := auth.GenerateFileEvidenceToken(auth.FileEvidenceScope{
+		WorkspaceID: testWorkspaceID, DaemonID: daemonID, TaskID: taskID, RuntimeID: runtimeID,
+		DispatchedAt: dispatched.Format(time.RFC3339Nano), ClaimDigest: digest, ExpiresAt: expires.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbfx.Insert(t, "daemon_token", testutil.Cols{
+		"workspace_id": testWorkspaceID, "daemon_id": daemonID, "owner_id": testUserID,
+		"token_hash": auth.HashToken(credential), "expires_at": expires,
+	})
+
+	report := middleware.DaemonAuth(testHandler.Queries, nil, nil)(http.HandlerFunc(testHandler.ReportTaskMessages))
+	send := func(seq int, status int) {
+		t.Helper()
+		req := batchMessagesRequest(t, taskID, []any{map[string]any{
+			"seq": seq, "type": "text", "content": "file evidence report",
+		}})
+		req.Header.Set("Authorization", "Bearer "+credential)
+		testutil.Call(t, report.ServeHTTP, req).Want(status)
+	}
+
+	send(1, http.StatusOK)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET file_claim_snapshot = '{"generation":2}'::jsonb WHERE id = $1`, taskID)
+	send(2, http.StatusConflict)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET dispatched_at = $2, file_claim_snapshot = $3::jsonb WHERE id = $1`,
+		taskID, dispatched.Add(time.Second), claim)
+	send(3, http.StatusConflict)
+	if n := dbfx.Count(t, `SELECT COUNT(*) FROM task_message WHERE task_id = $1`, taskID); n != 1 {
+		t.Fatalf("persisted %d messages, want one from the current claim", n)
 	}
 }
 
