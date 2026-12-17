@@ -18,13 +18,24 @@ Use your runtime brief's Mentions section to decide who needs to act next.
 A workflow handoff (entering a status that hands off) or an assignment to an
 agent can start that agent's run; a squad rule or a wakeup can also cover the
 next step. Read `run_outcome` in the `--output json` result of the status or
-assign write: `queued` or `coalesced` means a run is arranged, and `deferred`
-means it runs later (the issue is in backlog, or the assignee's active run
-covers it). When the next step is arranged this way, do not also mention that
-agent: assignment-triggered and comment-triggered runs queue separately, so
-the step can run twice. A `blocked` status, or the `run_suppressed` reason that
-`--no-start` produces, arranges nothing: report the reason instead of using a
-mention to get around it.
+assign write. `deferred` alone does not say whether anything will run, so read
+its `reason_code` too:
+
+- `queued` or `coalesced`: a run is arranged.
+- `deferred`, reason `already_active`: no new run; the assignee's active run on
+  this issue covers the change.
+- `deferred`, reason `deferred`: no run; the issue is in backlog and nothing
+  starts until it moves to an active status.
+- `deferred`, reason `run_suppressed`: no run; `--no-start` held it back.
+- `blocked`: no run; `reason_code` says why.
+
+When a queued, coalesced or active run covers the next step, do not also
+mention that agent: assignment-triggered and comment-triggered runs queue
+separately, so the step can run twice. Backlog, `run_suppressed` and `blocked`
+arrange nothing: if the step still needs someone, report the reason instead
+of using a mention to get around it. `run_outcome` belongs to status and
+assign writes; a comment reports each mention in `trigger_outcomes` instead
+(see [What does NOT happen](#what-does-not-happen)).
 
 Suppose the tests passed and none of these covers the next step.
 
@@ -168,7 +179,7 @@ above.
 
 Saving an issue comment does not confirm delivery. Check the intended
 target in `trigger_outcomes` when using JSON. Implicit squad routes have
-no entry. A queued, coalesced, deferred or steered input needs no repeat.
+no entry. Do not re-post queued, coalesced, deferred or steered input.
 Report a blocked handoff and its `reason_code`. The CLI prints
 `Mention not triggered` on stderr for blocked mentions. A squad leader
 may still have received the fallback.
@@ -189,11 +200,15 @@ again.
 
 Editing the body is a new trigger: it cancels in-flight runs this comment
 started and re-enqueues every agent the body still routes to, including those
-whose runs already finished. So if the comment reached any other agent, leave
-it and post one follow-up in the same thread with only the corrected mention;
-your brief's Output rule allows this one extra comment. If the missed target
-was its only agent recipient, correct the mention in place with
-`issue comment update` (see `--help` for the revision check). Updates omit
+whose runs already finished. So by default leave the comment and post one
+follow-up in the same thread with only the corrected mention; your brief's
+Output rule allows this one extra comment. Edit the mention in place with
+`issue comment update` (see `--help` for the revision check) only when the
+comment provably reached no other agent: no other target in `trigger_outcomes`
+is queued, coalesced, deferred or steered, and no implicit route applies. On a
+squad-assigned issue or in a guest squad's delegation thread, the leader can
+receive your comment with no entry there, and a corrected explicit mention
+replaces that route, so the edit cancels the leader's run. Updates omit
 `no_agent_route`. Either way, use `--output json` and check the corrected
 target in `trigger_outcomes`.
 
@@ -222,10 +237,10 @@ target in `trigger_outcomes`.
   `deferred` means a claim race durably recorded the follow-up obligation.
   Agent concurrency limits still apply, and runs for the same issue and agent
   execute serially. Stopping or retrying one thread does not cancel another
-  thread's queue. Do not re-post a successfully queued/coalesced/deferred input. Edit preview is the only exception:
-  `editing_comment_id` ignores pending tasks from the same comment being edited,
-  because save cancels those old tasks before it re-computes triggers. It is
-  still comment-scoped, not an agent-wide bypass.
+  thread's queue. Only edit preview with `editing_comment_id` bypasses
+  deduplication, and only for this comment's pending tasks (see above). Saving
+  cancels those tasks before routing again. Pending tasks from other comments
+  still dedupe.
 - **A hand-off to the issue assignee because your target is busy.** A reply
   already routed to an agent stays with that agent; an offline or queued target
   is waited for, never swapped for the issue assignee. Mention whoever else you

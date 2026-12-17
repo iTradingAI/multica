@@ -209,6 +209,18 @@ func TestRepoCheckoutHandler_BlocksCrossUserUnconnectedRepoInBotMode(t *testing.
 	}
 }
 
+type recordingManagedSyncCache struct {
+	recordingRepoCache
+	syncedWorkspace string
+	syncedRepos     []repocache.RepoInfo
+}
+
+func (c *recordingManagedSyncCache) SyncContext(_ context.Context, workspaceID string, repos []repocache.RepoInfo) error {
+	c.syncedWorkspace = workspaceID
+	c.syncedRepos = append(c.syncedRepos, repos...)
+	return nil
+}
+
 func TestRepoCheckoutHandler_PassesManagedBotIdentityToWorktree(t *testing.T) {
 	const repoURL = "https://github.com/multica-ai/multica"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +246,7 @@ func TestRepoCheckoutHandler_PassesManagedBotIdentityToWorktree(t *testing.T) {
 	defer server.Close()
 
 	workDir := t.TempDir()
-	cache := &recordingRepoCache{lookupPath: t.TempDir()}
+	cache := &recordingManagedSyncCache{recordingRepoCache: recordingRepoCache{lookupPath: t.TempDir()}}
 	d := newTestDaemonForHealth(t, server.URL)
 	d.repoCache = cache
 	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "v1", []RepoData{{URL: repoURL}}, json.RawMessage(`{"agent_git_identity_mode":"bot"}`))
@@ -263,6 +275,9 @@ func TestRepoCheckoutHandler_PassesManagedBotIdentityToWorktree(t *testing.T) {
 	d.repoCheckoutHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	if cache.syncedWorkspace != "ws-1" || len(cache.syncedRepos) != 1 || cache.syncedRepos[0].URL != repoURL {
+		t.Fatalf("authenticated sync got workspace %q and repositories %+v", cache.syncedWorkspace, cache.syncedRepos)
 	}
 	if len(cache.params) != 1 || cache.params[0].GitIdentity == nil {
 		t.Fatalf("expected 1 worktree call with GitIdentity, got %+v", cache.params)
