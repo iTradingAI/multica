@@ -46,7 +46,8 @@ vi.mock("@multica/core/api", async () => {
     },
   };
 });
-vi.mock("@multica/core/issues/mutations", () => ({
+vi.mock("@multica/core/issues/mutations", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@multica/core/issues/mutations")>(),
   useUpdateIssue: () => ({ mutateAsync: mockUpdate }),
   useBatchUpdateIssues: () => ({ mutateAsync: mockBatch }),
 }));
