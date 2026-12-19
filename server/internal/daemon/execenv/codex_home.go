@@ -100,6 +100,11 @@ type CodexHomeOptions struct {
 	// windows.sandbox key in the copied config first. Windows only. See
 	// codex_windows_sandbox_pin.go.
 	WindowsSandboxPin WindowsSandboxPin
+	// SkipUserMCP strips personal MCP servers (and user-level instructions /
+	// plugin exposure) from the copied per-task CODEX_HOME. Set for quick-create
+	// tasks so user-global Codex tools never leak into issue creation while
+	// normal execution runs keep inheriting them (MUL-11485).
+	SkipUserMCP bool
 }
 
 // prepareCodexHome is a thin wrapper around prepareCodexHomeWithOpts kept for
@@ -216,6 +221,22 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 		return fmt.Errorf("create codex-home dir: %w", err)
 	}
 
+	if opts.SkipUserMCP {
+		if err := verifyTaskHomeComponentsForLink(codexHome, filepath.Join(codexHome, ".tmp")); err != nil {
+			return err
+		}
+		root, err := os.OpenRoot(codexHome)
+		if err != nil {
+			return fmt.Errorf("open quick-create codex home: %w", err)
+		}
+		defer root.Close()
+		for _, name := range []string{"plugins", codexBundledMarketplacesRelPath, "instructions.md"} {
+			if err := root.RemoveAll(name); err != nil {
+				return fmt.Errorf("clear quick-create codex home %s: %w", name, err)
+			}
+		}
+	}
+
 	// Give the task its own local sessions/ directory instead of symlinking the
 	// shared ~/.codex/sessions in — a huge shared history would otherwise stall
 	// Codex's `initialize` state backfill (MUL-4424). See prepareCodexSessionsDir.
@@ -246,6 +267,9 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	for _, name := range codexCopiedFiles {
 		src := filepath.Join(sharedHome, name)
 		dst := filepath.Join(codexHome, name)
+		if opts.SkipUserMCP && name == "instructions.md" {
+			continue
+		}
 		if err := syncCopiedFile(src, dst); err != nil {
 			logger.Warn("execenv: codex-home sync failed", "file", name, "error", err)
 			if name == "config.toml" {
@@ -261,6 +285,11 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	// user-level registry is redundant here. See codex_skill_strip.go.
 	if err := sanitizeCopiedCodexConfig(filepath.Join(codexHome, "config.toml")); err != nil {
 		logger.Warn("execenv: codex-home sanitize config failed", "error", err)
+	}
+	if opts.SkipUserMCP {
+		if err := stripCopiedCodexUserMcp(filepath.Join(codexHome, "config.toml")); err != nil {
+			return fmt.Errorf("strip codex user mcp_servers: %w", err)
+		}
 	}
 
 	requiresHooks, err := syncCodexReferencedFiles(codexHome, sharedHome, opts.InheritUserHooks)
@@ -280,18 +309,20 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 		}
 	}
 
-	if err := exposeSharedCodexPluginCache(codexHome, sharedHome); err != nil {
-		logger.Warn("execenv: codex-home plugin cache exposure failed", "error", err)
-	}
-	// Expose the desktop app's bundled plugin marketplaces (openai-bundled:
-	// browser, chrome, ...) inside the task home. The CLI resolves bundled
-	// marketplace sources against the ACTIVE CODEX_HOME and silently drops
-	// ones outside it, so without this the task loses the marketplace whose
-	// browser plugin owns the Stop/Interrupt hooks that tell node_repl
-	// "turn_ended" — no notification, no tab cleanup, no session release.
-	// See codex_bundled_marketplaces.go.
-	if err := exposeSharedCodexBundledMarketplaces(codexHome, sharedHome); err != nil {
-		logger.Warn("execenv: codex-home bundled marketplaces exposure failed", "error", err)
+	if !opts.SkipUserMCP {
+		if err := exposeSharedCodexPluginCache(codexHome, sharedHome); err != nil {
+			logger.Warn("execenv: codex-home plugin cache exposure failed", "error", err)
+		}
+		// Expose the desktop app's bundled plugin marketplaces (openai-bundled:
+		// browser, chrome, ...) inside the task home. The CLI resolves bundled
+		// marketplace sources against the ACTIVE CODEX_HOME and silently drops
+		// ones outside it, so without this the task loses the marketplace whose
+		// browser plugin owns the Stop/Interrupt hooks that tell node_repl
+		// "turn_ended" — no notification, no tab cleanup, no session release.
+		// See codex_bundled_marketplaces.go.
+		if err := exposeSharedCodexBundledMarketplaces(codexHome, sharedHome); err != nil {
+			logger.Warn("execenv: codex-home bundled marketplaces exposure failed", "error", err)
+		}
 	}
 
 	// Write a daemon-managed sandbox block into config.toml. On macOS we may

@@ -338,8 +338,11 @@ vi.mock("../../editor", async () => ({
 
 // Mock common components
 vi.mock("../../common/actor-avatar", () => ({
-  ActorAvatar: ({ actorType, actorId }: any) => (
-    <span data-testid="actor-avatar">
+  ActorAvatar: ({ actorType, actorId, profileLink }: any) => (
+    <span
+      data-testid="actor-avatar"
+      data-profile-link={profileLink === undefined ? undefined : String(profileLink)}
+    >
       {actorType}:{actorId}
     </span>
   ),
@@ -1907,12 +1910,46 @@ describe("IssueDetail (shared)", () => {
       );
     }
 
-    it("opens the issue page on its own, with no Inbox crumb in the header", async () => {
+    it("opens the issue page from the compact identifier link, revealing the title only once H1 leaves the viewport, with no Inbox crumb", async () => {
       const { container } = renderWithArchive();
 
-      const open = await screen.findByRole("button", { name: enIssues.detail.open_issue_page });
-      expect(open).toHaveAttribute("href", "/test/issues/TES-1");
+      const openLink = await screen.findByRole("link", { name: enIssues.detail.open_issue_page });
+      const header = container.querySelector("header")!;
+      expect(openLink.closest("header")).toBe(header);
+      expect(openLink).toHaveAttribute("href", "/test/issues/TES-1");
+      expect(openLink).toHaveClass("overflow-hidden");
+      expect(openLink).toHaveTextContent("TES-1");
+      expect(openLink).not.toHaveTextContent("Implement authentication");
+      expect(screen.queryByRole("button", { name: enIssues.detail.open_issue_page })).not.toBeInTheDocument();
       expect(container.querySelector('header a[href="/test/inbox"]')).toBeNull();
+
+      // Simulate a two-line H1 whose bottom is still 47px inside the scroll container
+      // after scrolling 49px — the header must NOT duplicate the title yet.
+      const scrollEl = container.querySelector<HTMLElement>("[data-tab-scroll-root]")!;
+      const titleEl = container.querySelector<HTMLElement>('[data-mc="issue-title"]')!;
+      let titleBottom = 95;
+      vi.spyOn(scrollEl, "getBoundingClientRect").mockImplementation(
+        () => ({ top: 48, bottom: 530, left: 0, right: 900, width: 900, height: 482, x: 0, y: 48, toJSON: () => ({}) }),
+      );
+      vi.spyOn(titleEl, "getBoundingClientRect").mockImplementation(
+        () => ({ top: titleBottom - 72, bottom: titleBottom, left: 0, right: 600, width: 600, height: 72, x: 0, y: titleBottom - 72, toJSON: () => ({}) }),
+      );
+
+      Object.defineProperty(scrollEl, "scrollTop", { value: 49, configurable: true });
+      fireEvent.scroll(scrollEl);
+      expect(openLink).not.toHaveTextContent("Implement authentication");
+
+      // Once the title bottom scrolls past the scroll container top, the header reveals it.
+      titleBottom = 46;
+      Object.defineProperty(scrollEl, "scrollTop", { value: 110, configurable: true });
+      fireEvent.scroll(scrollEl);
+      await waitFor(() => expect(openLink).toHaveTextContent("Implement authentication"));
+
+      // Scrolling back up hides the header title again.
+      titleBottom = 120;
+      Object.defineProperty(scrollEl, "scrollTop", { value: 0, configurable: true });
+      fireEvent.scroll(scrollEl);
+      await waitFor(() => expect(openLink).not.toHaveTextContent("Implement authentication"));
     });
 
     it("leaves the issue page without either", async () => {
@@ -1939,7 +1976,7 @@ describe("IssueDetail (shared)", () => {
       expect(within(headerActions).getByText(enIssues.status.in_progress)).toBeInTheDocument();
     });
 
-    it("places the notification's actions inline in the header after the issue's own, never above the composer", async () => {
+    it("keeps Inbox triage actions in the header and places status and assignee inline below the title", async () => {
       const { container } = renderWithArchive();
 
       const archive = await screen.findByRole("button", { name: enInbox.context_menu.archive });
@@ -1949,22 +1986,25 @@ describe("IssueDetail (shared)", () => {
       expect(bar.closest("[data-composer-dock]")).toBeNull();
       expect(within(bar).queryByText(enInbox.labels.commented)).toBeNull();
 
-      const headerActions = container.querySelector<HTMLElement>('[data-testid="issue-header-actions"]')!;
-      expect(headerActions.closest("header")).toBe(header);
-      expect(within(headerActions).getByText(enIssues.status.in_progress)).toBeInTheDocument();
-      expect(headerActions.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(container.querySelector('[data-testid="issue-header-actions"]')).toBeNull();
+      const inlineMeta = container.querySelector<HTMLElement>('[data-testid="inbox-inline-meta"]')!;
+      expect(inlineMeta).not.toBeNull();
+      expect(inlineMeta.closest("header")).toBeNull();
+      expect(within(inlineMeta).getByText(enIssues.status.in_progress)).toBeInTheDocument();
+      const titleEl = container.querySelector<HTMLElement>('[data-mc="issue-title"]')!;
+      expect(titleEl.compareDocumentPosition(inlineMeta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Mark as done" })).not.toBeInTheDocument();
     });
 
-    it("omits duplicate issue chips from the header while the properties sidebar is open, keeping Inbox actions", async () => {
+    it("omits duplicate inline metadata while the properties sidebar is open, keeping Inbox actions in the header", async () => {
       const { container } = renderWithArchive(() => {}, { defaultSidebarOpen: true });
 
       const archive = await screen.findByRole("button", { name: enInbox.context_menu.archive });
       expect(archive.closest("header")).not.toBeNull();
-      expect(container.querySelector('[data-testid="issue-header-actions"]')).toBeNull();
+      expect(container.querySelector('[data-testid="inbox-inline-meta"]')).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: enIssues.detail.sidebar_tooltip }));
-      await waitFor(() => expect(container.querySelector('[data-testid="issue-header-actions"]')).not.toBeNull());
+      await waitFor(() => expect(container.querySelector('[data-testid="inbox-inline-meta"]')).not.toBeNull());
     });
 
     it("prepends inbox menu items into the header's single More actions menu", async () => {
@@ -1984,7 +2024,7 @@ describe("IssueDetail (shared)", () => {
 
       const archive = await screen.findByRole("button", { name: enInbox.context_menu.archive });
       expect(archive.closest("header")).not.toBeNull();
-      const composer = container.querySelector("[data-mc='comment-composer']")?.parentElement;
+      const composer = container.querySelector("[data-mc='comment-composer']")?.closest("[data-issue-composer]");
       expect(composer).toHaveClass("mt-4");
       expect(composer).not.toHaveClass("sticky");
       expect(container.querySelector("[data-composer-dock] [data-inbox-bar]")).toBeNull();
@@ -4283,7 +4323,7 @@ describe("IssueDetail (shared)", () => {
       expect(within(nav).queryByRole("button", { name: /: Reply inside resolved thread$/ })).toBeNull();
       act(() => within(nav).getByRole("button", { name: "Resolved root (resolved)" }).focus());
       fireEvent.click(
-        within(nav.parentElement!).getByRole("button", { name: "Show 1 reply" }),
+        within(nav.closest("[data-thread-minimap]")!).getByRole("button", { name: "Show 1 reply" }),
         { detail: 0 },
       );
       fireEvent.click(within(nav).getByRole("button", { name: /: Reply inside resolved thread$/ }));
@@ -4873,6 +4913,109 @@ describe("IssueDetail (shared)", () => {
       await waitFor(() => expect(scroller.scrollTop).toBe(284));
     });
 
+    it("hands the outline from the right-edge rail to the header popover below 576px (including 575.64px) and supports direct jump-to-bottom", async () => {
+      mockApiObj.listTimeline.mockResolvedValue([]);
+      mockApiObj.listChildIssues.mockResolvedValue({
+        issues: [subIssue({ id: "child-1", title: "Child destination" })],
+      });
+
+      // Fractional 575.64px rounds to integer clientWidth 576, yet CSS `@xl`
+      // (36rem = 576px) is still inactive; the rail must stay off until >= 576.00.
+      let inlineSize = 575.64;
+      let roundedClientWidth = 576;
+      const callbacks = new Set<ResizeObserverCallback>();
+      const OriginalResizeObserver = globalThis.ResizeObserver;
+      class MockResizeObserver {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+        }
+        observe(target: Element) {
+          callbacks.add(this.cb);
+          if (target.hasAttribute("data-tab-scroll-root")) {
+            this.cb(
+              [
+                {
+                  target,
+                  contentBoxSize: [{ inlineSize, blockSize: 800 }],
+                  contentRect: { width: inlineSize, height: 800 },
+                } as unknown as ResizeObserverEntry,
+              ],
+              this as unknown as ResizeObserver,
+            );
+          }
+        }
+        unobserve() {}
+        disconnect() {
+          callbacks.delete(this.cb);
+        }
+      }
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return this.hasAttribute("data-tab-scroll-root") ? roundedClientWidth : 0;
+        });
+
+      try {
+        const { container } = renderIssueDetail();
+        await findInlineChild("Child destination");
+
+        // At 575.64px (even though integer clientWidth is 576): rail stays off, header trigger mounts.
+        expect(container.querySelector("[data-thread-minimap]")).toBeNull();
+        const headerBtn = container.querySelector<HTMLButtonElement>("[data-thread-outline-trigger]");
+        expect(headerBtn).toBeTruthy();
+
+        // Near bottom (148px remaining): Jump to bottom in header outline jumps directly to scroll end.
+        const scroller = container.querySelector<HTMLDivElement>("[data-tab-scroll-root]")!;
+        let scrollTop = 1052;
+        Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 800 });
+        Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 2000 });
+        Object.defineProperty(scroller, "scrollTop", {
+          configurable: true,
+          get: () => scrollTop,
+          set: (v: number) => {
+            scrollTop = v;
+          },
+        });
+        fireEvent.scroll(scroller);
+
+        fireEvent.click(headerBtn!);
+        const nav = await screen.findByRole("navigation", { name: "Quick navigation" });
+        expect(within(nav).getByRole("button", { name: "Sub-issues" })).toBeInTheDocument();
+
+        const jumpBottomBtn = await screen.findByRole("button", { name: "Jump to bottom" });
+        expect(jumpBottomBtn).toBeEnabled();
+        fireEvent.click(jumpBottomBtn);
+        expect(scrollTop).toBe(1200);
+
+        // At exact 576.00px: rail returns, header button unmounts.
+        inlineSize = 576;
+        roundedClientWidth = 576;
+        act(() => {
+          callbacks.forEach((cb) =>
+            cb(
+              [
+                {
+                  target: scroller,
+                  contentBoxSize: [{ inlineSize, blockSize: 800 }],
+                  contentRect: { width: inlineSize, height: 800 },
+                } as unknown as ResizeObserverEntry,
+              ],
+              {} as ResizeObserver,
+            ),
+          );
+        });
+        await waitFor(() => {
+          expect(container.querySelector("[data-thread-minimap]")).toBeTruthy();
+        });
+        expect(container.querySelector("[data-thread-outline-trigger]")).toBeNull();
+      } finally {
+        clientWidthSpy.mockRestore();
+        globalThis.ResizeObserver = OriginalResizeObserver;
+      }
+    });
+
     it("renders priority, labels, due date and nested progress on rows", async () => {
       mockApiObj.listChildIssues.mockResolvedValue({
         issues: [
@@ -5036,6 +5179,201 @@ describe("IssueDetail (shared)", () => {
       const due = screen.getByText("Jan 1");
       expect(due.closest("span")?.className).not.toContain("text-destructive");
       expect(due.closest("span")?.className).toContain("text-muted-foreground");
+    });
+
+    it("opens run-confirm modal instead of writing directly when assigning an agent on a sub-issue row", async () => {
+      mockApiObj.listAgents.mockResolvedValue([
+        {
+          id: "agent-1",
+          workspace_id: "ws-1",
+          name: "Claude Agent",
+          runtime_mode: "local",
+          runtime_id: "rt-1",
+          owner_id: "user-1",
+          permission_mode: "private",
+          archived_at: null,
+        },
+      ]);
+      mockApiObj.listChildIssues.mockResolvedValue({
+        issues: [
+          subIssue({
+            id: "child-1",
+            number: 11,
+            identifier: "TES-11",
+            title: "Run confirm target",
+            status: "todo",
+          }),
+        ],
+      });
+
+      renderIssueDetail();
+
+      const title = await findInlineChild("Run confirm target");
+      const row = title.closest<HTMLElement>('[class~="group/row"]')!;
+      // Row buttons: [status trigger, assignee trigger]
+      const rowButtons = within(row).getAllByRole("button");
+      fireEvent.click(rowButtons[rowButtons.length - 1]!);
+
+      const agentItem = await waitFor(() => {
+        const popover = document.querySelector<HTMLElement>('[data-slot="popover-content"]');
+        if (!popover) throw new Error("assignee popover not open");
+        return within(popover).getByText("Claude Agent");
+      });
+      fireEvent.click(agentItem);
+
+      expect(mockOpenModal).toHaveBeenCalledWith("issue-run-confirm", {
+        issueIds: ["child-1"],
+        mode: "assign",
+        assigneeType: "agent",
+        assigneeId: "agent-1",
+      });
+      expect(mockApiObj.updateIssue).not.toHaveBeenCalled();
+    });
+
+    it("opens run-confirm modal when promoting an agent-owned parked sub-issue out of backlog", async () => {
+      mockApiObj.listChildIssues.mockResolvedValue({
+        issues: [
+          subIssue({
+            id: "child-1",
+            number: 11,
+            identifier: "TES-11",
+            title: "Parked sub-issue",
+            status: "backlog",
+            assignee_type: "agent",
+            assignee_id: "agent-1",
+          }),
+        ],
+      });
+
+      const entries: IssueStatusEntry[] = [
+        {
+          id: "s-backlog",
+          workspace_id: "ws-1",
+          key: "backlog",
+          name: "Backlog",
+          description: "",
+          category: "unstarted",
+          color: "#9ca3af",
+          icon: "circle-dashed",
+          position: 0,
+          is_system: true,
+          archived_at: null,
+          parks_agent: true,
+          created_at: "",
+          updated_at: "",
+        },
+        {
+          id: "s-todo",
+          workspace_id: "ws-1",
+          key: "todo",
+          name: "Todo",
+          description: "",
+          category: "unstarted",
+          color: "#6b7280",
+          icon: "circle",
+          position: 1,
+          is_system: true,
+          archived_at: null,
+          parks_agent: false,
+          created_at: "",
+          updated_at: "",
+        },
+      ];
+      renderIssueDetailWithStatusCatalog(entries);
+
+      const title = await findInlineChild("Parked sub-issue");
+      const row = title.closest<HTMLElement>('[class~="group/row"]')!;
+      const rowButtons = within(row).getAllByRole("button");
+      fireEvent.click(rowButtons[0]!);
+
+      fireEvent.click(await screen.findByText("Todo"));
+
+      expect(mockOpenModal).toHaveBeenCalledWith("issue-run-confirm", {
+        issueIds: ["child-1"],
+        mode: "promote",
+        status: "todo",
+        assigneeType: "agent",
+        assigneeId: "agent-1",
+      });
+      expect(mockApiObj.updateIssue).not.toHaveBeenCalled();
+    });
+
+    it("applies member assignment directly on a sub-issue row without opening run-confirm", async () => {
+      const child = subIssue({
+        id: "child-1",
+        number: 11,
+        identifier: "TES-11",
+        title: "Human sub-issue",
+        status: "todo",
+      });
+      mockApiObj.listChildIssues.mockResolvedValue({ issues: [child] });
+      mockApiObj.updateIssue.mockResolvedValue({
+        ...child,
+        assignee_type: "member",
+        assignee_id: "user-1",
+      });
+
+      renderIssueDetail();
+
+      const title = await findInlineChild("Human sub-issue");
+      const row = title.closest<HTMLElement>('[class~="group/row"]')!;
+      const rowButtons = within(row).getAllByRole("button");
+      fireEvent.click(rowButtons[rowButtons.length - 1]!);
+
+      const memberItem = await waitFor(() => {
+        const popover = document.querySelector<HTMLElement>('[data-slot="popover-content"]');
+        if (!popover) throw new Error("assignee popover not open");
+        return within(popover).getByText("Test User");
+      });
+      fireEvent.click(memberItem);
+
+      await waitFor(() =>
+        expect(mockApiObj.updateIssue).toHaveBeenCalledWith("child-1", {
+          assignee_type: "member",
+          assignee_id: "user-1",
+        }),
+      );
+      expect(mockOpenModal).not.toHaveBeenCalled();
+    });
+
+    it("renders sub-issue rows read-only for guests without checkbox or inline pickers", async () => {
+      mockApiObj.listMembers.mockResolvedValue([
+        { user_id: "user-1", name: "Test User", email: "test@test.com", role: "guest" },
+      ]);
+      mockApiObj.listChildIssues.mockResolvedValue({
+        issues: [
+          subIssue({
+            id: "child-1",
+            number: 11,
+            identifier: "TES-11",
+            title: "Read-only sub-issue",
+            status: "in_progress",
+            priority: "high",
+            due_date: "2026-06-15",
+            assignee_type: "member",
+            assignee_id: "user-1",
+          }),
+        ],
+      });
+
+      renderIssueDetail();
+
+      const title = await findInlineChild("Read-only sub-issue");
+      const row = title.closest<HTMLElement>('[class~="group/row"]')!;
+
+      // Read-only facts stay visible: identifier, due date, and avatar.
+      expect(within(row).getByText("TES-11")).toBeInTheDocument();
+      expect(within(row).getByText("Jun 15")).toBeInTheDocument();
+      const avatar = within(row).getByTestId("actor-avatar");
+      expect(avatar).toHaveTextContent("member:user-1");
+      expect(avatar).toHaveAttribute("data-profile-link", "false");
+
+      // Guests get no checkboxes or inline picker triggers on sub-issue rows.
+      await waitFor(() => {
+        expect(within(row).queryByRole("checkbox")).toBeNull();
+        expect(within(row).queryAllByRole("button")).toHaveLength(0);
+      });
+      expect(screen.queryByRole("checkbox", { name: "Select all sub-issues" })).toBeNull();
     });
   });
 

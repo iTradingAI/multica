@@ -63,7 +63,11 @@ import { TabBar } from "./tab-bar";
 import { TabContent } from "./tab-content";
 import { FloatingTerminal } from "./floating-terminal";
 import { WindowOverlay } from "./window-overlay";
-import { UpdateNotification } from "./update-notification";
+import {
+  UpdatePromptCornerCard,
+  UpdatePromptProvider,
+  UpdateRailEntry,
+} from "./update-notification";
 import { WindowToolbar } from "./window-toolbar";
 import { useWindowChrome } from "@/hooks/use-window-chrome";
 
@@ -577,52 +581,52 @@ export function DesktopShell() {
             hasExternalTrigger
             className="flex-1 bg-app-shell [--sidebar-wrapper-fill:var(--app-shell)]"
           >
-            <AppShellProvider renderedPathname={renderedPathname}>
-              <ShellRouteDataPrefetch>
-                {slug && <GlobalShortcuts />}
-                {slug && (
-                  <DesktopAppMenuBridge
-                    slug={slug}
-                    onOpenDaemonLogs={() => setDaemonLogsOpen(true)}
-                  />
-                )}
-                {slug && <DesktopTrayTasksBridge slug={slug} />}
-                {slug && <WindowToolbar />}
-                {slug && (
-                  <AppRail
-                    topSlot={<RailTopSpacer />}
-                    footerSlot={<UpdateNotification />}
-                    // The card starts right under the top bar; the 7px
-                    // centres the workspace tile on its header band.
-                    className="hidden pt-[7px] md:flex"
-                  />
-                )}
-                {slug && <CompactNavSheet />}
-                {/* Right side: header + content card */}
-                <div className="flex flex-1 min-w-0 flex-col">
-                  <MainTopBar railMounted={Boolean(slug)} />
-                  <MainCanvas railMounted={Boolean(slug)} showWorkspaceLoading={!slug}>
-                    {/* Same indicator, same anchor as web: DashboardLayout puts
-                        it at the top of the content column, and this is
-                        desktop's equivalent relative/overflow-hidden box.
-                        Desktop used to have no navigation feedback at all — a
-                        click just froze until the destination committed
-                        (MUL-6404). */}
-                    <NavigationProgress />
-                    {slug && <WorkspaceTrialNotices />}
-                    <TabContent />
-                    {/* Both float above tab content inside the canvas; the
-                        terminal sits higher in z-order because it is the
-                        element the user just summoned with a chord. */}
-                    {slug && <FloatingChat />}
-                    {slug && <FloatingTerminal />}
-                    {slug && <StarPrompt />}
-                    {slug && <WhatsNewDeck />}
-                  </MainCanvas>
-                  {slug && <AppBottomBar />}
-                </div>
-              </ShellRouteDataPrefetch>
-            </AppShellProvider>
+            <UpdatePromptProvider>
+              <AppShellProvider renderedPathname={renderedPathname}>
+                <ShellRouteDataPrefetch>
+                  {slug && <GlobalShortcuts />}
+                  {slug && (
+                    <DesktopAppMenuBridge
+                      slug={slug}
+                      onOpenDaemonLogs={() => setDaemonLogsOpen(true)}
+                    />
+                  )}
+                  {slug && <DesktopTrayTasksBridge slug={slug} />}
+                  {slug && <WindowToolbar />}
+                  {slug && (
+                    <AppRail
+                      topSlot={<RailTopSpacer />}
+                      footerSlot={<UpdateRailEntry />}
+                      // The card starts right under the top bar; the 7px
+                      // centres the workspace tile on its header band.
+                      className="hidden pt-[7px] md:flex"
+                    />
+                  )}
+                  {slug && <CompactNavSheet railFooterSlot={<UpdateRailEntry />} />}
+                  {/* Right side: header + content card */}
+                  <div className="flex flex-1 min-w-0 flex-col">
+                    <MainTopBar railMounted={Boolean(slug)} />
+                    <MainCanvas railMounted={Boolean(slug)} showWorkspaceLoading={!slug}>
+                      {/* Same indicator, same anchor as web: DashboardLayout puts
+                          it at the top of the content column, and this is
+                          desktop's equivalent relative/overflow-hidden box.
+                          Desktop used to have no navigation feedback at all — a
+                          click just froze until the destination committed
+                          (MUL-6404). */}
+                      <NavigationProgress />
+                      {slug && <WorkspaceTrialNotices />}
+                      <TabContent />
+                      {slug && <FloatingChat />}
+                      {slug && <FloatingTerminal />}
+                      {slug && <UpdatePromptCornerCard />}
+                      {slug && <StarPrompt />}
+                      {slug && <WhatsNewDeck />}
+                    </MainCanvas>
+                    {slug && <AppBottomBar />}
+                  </div>
+                </ShellRouteDataPrefetch>
+              </AppShellProvider>
+            </UpdatePromptProvider>
           </SidebarProvider>
         </div>
         {slug && <ModalRegistry />}
