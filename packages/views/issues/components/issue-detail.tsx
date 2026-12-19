@@ -12,13 +12,14 @@ import { useStatusLabel } from "../utils/status-label";
 import { latestSquadHandoffRound, type ActivityT } from "./activity-text";
 import { useIssueStatuses } from "@multica/core/issue-statuses/hooks";
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useId, memo, Fragment, type ComponentProps, type ReactNode } from "react";
-import { AnimatePresence } from "motion/react";
-import { UI_MOTION_DURATION } from "@multica/ui/lib/motion";
+import { AnimatePresence, motion } from "motion/react";
+import { UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
 import { Virtuoso, type ListRange, type VirtuosoHandle } from "react-virtuoso";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { AppLink, useBackOrReplace } from "../../navigation";
 import { IssueRelationsSection } from "./issue-blockers";
 import { IssueDuplicateBanner, isDuplicateIssue } from "./issue-duplicates";
+import { IssueStandbyBanner } from "./issue-standby-banner";
 import {
   AlertTriangle,
   CalendarClock,
@@ -49,6 +50,9 @@ import { Sheet, SheetContent } from "@multica/ui/components/ui/sheet";
 import { useIsMobile } from "@multica/ui/hooks/use-mobile";
 import { StorageLimitNotice } from "../../billing/storage-limit-notice";
 import { useDocCollab, type DocCollaborator } from "../../docs/components/use-doc-collab";
+import { composerFocusFor } from "./composer-focus";
+import { ImageReplyContext, ReplyComposer, useImageReply } from "../../editor/image-reply";
+import { usePreviewDock } from "../../editor/preview-dock";
 import { ContentEditor, ReadonlyContent, type ContentEditorRef, TitleEditor, type TitleEditorRef, useFileDropZone, FileDropOverlay, useLazyEditor, useEditorUpload, PreviewSequenceProvider, collectPreviewSequence, ImageThumbnailsProvider } from "../../editor";
 import { IssueWakeupHeaderChip } from "./issue-wakeup-header-chip";
 import { BoundedContentEditor } from "../../editor/bounded-content-editor";
@@ -86,7 +90,7 @@ import { commentLandingTarget, isDeletedComment } from "@multica/core/issues/com
 import { selectPinnedComments } from "@multica/core/issues/pinned-comments";
 import { issueTimelineIndex, type IssueTimelineIndex } from "./issue-timeline-index";
 import { formatDateOnly, isPastDateOnly } from "@multica/core/issues/date";
-import { useUpdateIssue } from "@multica/core/issues/mutations";
+import { hasPendingIssueStatusWrite, useUpdateIssue } from "@multica/core/issues/mutations";
 import { toast } from "sonner";
 import { errorCode } from "@multica/core/api";
 import { StatusIcon } from "./status-icon";
@@ -101,6 +105,7 @@ import { LabelPicker } from "./pickers/label-picker";
 import { CustomPropertyValueEditor, CustomPropertyValueDisplay } from "./pickers/custom-property-picker";
 import { Switch } from "@multica/ui/components/ui/switch";
 import { IssueActionsDropdown, IssueSnoozeBar, useIssuePageMenu, useIssueActions, useArchivedInboxItemId, IssueActionsContextMenu, IssueContextMenuProvider } from "../actions";
+import { runConfirmIntent } from "../actions/run-confirm-gate";
 import {
   captureSingleIssueUndoSnapshot,
   pushSingleIssueUndo,
@@ -115,6 +120,7 @@ import { IssuePropertyPills } from "./issue-property-pills";
 import { LocalDirectoryHint } from "../../projects/components/local-directory-hint";
 import { revealElement, useNewRunIds } from "./use-run-comment-motion";
 import { AgentRunComment, CommentCard } from "./comment-card";
+import { IssueQuestionHeaderChip } from "./agent-question-card";
 import { useCommentBodyFoldStore, useCommentDraftStore } from "@multica/core/issues/stores";
 import { isPendingCommentId, usePendingCommentsStore } from "@multica/core/issues/stores/pending-comments-store";
 import { EMPTY_COMMENT_RUNS, type CommentRun } from "./comment-runs";
@@ -136,7 +142,7 @@ import { useCommentAnnotations } from "./use-comment-annotations";
 import { CurrentIssueRenderContextProvider } from "../current-issue-render-context";
 import { ResolvedThreadBar } from "./resolved-thread-bar";
 import { PinnedComments } from "./pinned-comments";
-import { ThreadMinimap, type ThreadMinimapThread } from "./thread-minimap";
+import { ThreadMinimap, ThreadOutlineButton, type ThreadMinimapThread } from "./thread-minimap";
 import { collectThreadParticipants, deriveThreadResolution } from "./thread-utils";
 import { IssueAgentHeaderChip } from "./issue-agent-header-chip";
 import { IssuePresenceHeaderChip } from "./issue-presence-header-chip";
@@ -220,10 +226,11 @@ import {
   useViewStateWriter,
 } from "../../platform";
 import { cn } from "@multica/ui/lib/utils";
+import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { CollectionPageState } from "../../layout/collection-page";
 import { PAGE_GUTTER, usePageHeaderTitleBar } from "../../layout/page-header";
-import { READING_COLUMN } from "../../layout/reading-column";
+import { ISSUE_READING_GUTTER, READING_COLUMN } from "../../layout/reading-column";
 import { useShowInSidebar } from "../../layout/panels/show-in-sidebar";
 
 import { ProgressRing } from "./progress-ring";
@@ -568,12 +575,13 @@ const RESOLVE_ANCHOR_TTL_MS = 5000;
 
 // SubIssueRow — sub-issue list item with inline status & assignee editing
 
-const SubIssueRow = memo(function SubIssueRow({
+export const SubIssueRow = memo(function SubIssueRow({
   child,
   childProgress,
   rowProps,
   customProperties,
   compact = false,
+  guest = false,
 }: {
   child: Issue;
   /** The sub-issue's OWN children progress (it can itself be a parent). */
@@ -584,6 +592,8 @@ const SubIssueRow = memo(function SubIssueRow({
   customProperties: IssueProperty[];
   /** Narrow properties sidebar: title, identifier and the shared status picker. */
   compact?: boolean;
+  /** Guests see read-only status, due date, and assignee with no checkbox or pickers. */
+  guest?: boolean;
 }) {
   const { t } = useT("issues");
   const locale = useLocale();
@@ -592,8 +602,9 @@ const SubIssueRow = memo(function SubIssueRow({
   const wsId = useWorkspaceId();
   const updateIssue = useUpdateIssue();
   const queryClient = useQueryClient();
+  const openModal = useModalStore((s) => s.open);
   const { selectedIds, toggle: toggleSelected } = useIssueSurfaceSelection();
-  const selected = selectedIds.has(child.id);
+  const selected = !guest && selectedIds.has(child.id);
   const childStatusCatalog = useIssueStatuses(wsId);
   // Category, not key: a custom status in the done/cancelled categories is
   // finished work and has to strike through like any other. (MUL-6243)
@@ -604,17 +615,19 @@ const SubIssueRow = memo(function SubIssueRow({
   );
 
   const handleUpdate = useCallback(
-    (updates: Partial<UpdateIssueRequest>) => {
-      // Read synchronously: a second click can precede a React render, and
-      // this child is mounted in both the body and the properties sidebar.
-      if (updates.status !== undefined && queryClient.isMutating({
-        predicate: (mutation) => {
-          const variables = mutation.state.variables;
-          return typeof variables === "object" && variables !== null &&
-            "id" in variables && variables.id === child.id &&
-            "status" in variables && variables.status !== undefined;
-        },
-      }) > 0) return;
+    (
+      updates: Partial<UpdateIssueRequest>,
+      options?: { skipRunConfirm?: boolean },
+    ) => {
+      if (guest) return;
+      if (updates.status !== undefined && hasPendingIssueStatusWrite(queryClient, wsId, child.id)) return;
+      if (!options?.skipRunConfirm) {
+        const intent = runConfirmIntent(child, updates, { entryOf: childStatusCatalog.entryOf });
+        if (intent) {
+          openModal("issue-run-confirm", intent);
+          return;
+        }
+      }
       const undoSnapshot = captureSingleIssueUndoSnapshot(
         qc,
         wsId,
@@ -668,8 +681,49 @@ const SubIssueRow = memo(function SubIssueRow({
             ),
         );
     },
-    [child, qc, queryClient, wsId, updateIssue, t],
+    [guest, child, childStatusCatalog.entryOf, openModal, qc, queryClient, wsId, updateIssue, t],
   );
+
+  const statusIcon = (
+    <StatusIcon
+      status={child.status}
+      category={childStatusCatalog.categoryOf(child.status)}
+      color={childStatusCatalog.colorOf(child.status)}
+      icon={childStatusCatalog.iconOf(child.status)}
+      className="h-[15px] w-[15px] shrink-0"
+    />
+  );
+
+  const dueDateDisplay =
+    rowProps.dueDate && child.due_date ? (
+      <span
+        className={cn(
+          "flex shrink-0 items-center gap-1 text-caption tabular-nums",
+          !isDone && isPastDateOnly(child.due_date)
+            ? "text-destructive"
+            : "text-muted-foreground",
+        )}
+      >
+        <CalendarDays className="size-3" />
+        {shortDate(child.due_date, locale)}
+      </span>
+    ) : null;
+
+  const assigneeDisplay =
+    child.assignee_type && child.assignee_id ? (
+      <ActorAvatar
+        actorType={child.assignee_type}
+        actorId={child.assignee_id}
+        size="sm"
+        profileLink={false}
+        className="shrink-0"
+      />
+    ) : (
+      <span
+        aria-hidden
+        className="h-5 w-5 rounded-full border border-dashed border-muted-foreground/30 shrink-0"
+      />
+    );
 
   // AppLink wraps only the title/identifier area. Pickers and checkbox are
   // siblings, so their clicks never navigate — no stopPropagation acrobatics
@@ -686,48 +740,49 @@ const SubIssueRow = memo(function SubIssueRow({
       >
         {/* Priority yields on row hover or checkbox keyboard focus.
             Opacity (not display) keeps the checkbox keyboard-tabbable. */}
-        {!compact && <div className="group/selection relative flex h-4 w-4 shrink-0 items-center justify-center">
-          {rowProps.priority && (
-            <PriorityIcon
-              priority={child.priority}
-              className={cn(
-                "transition-opacity",
-                selected
-                  ? "opacity-0"
-                  : "group-hover/row:opacity-0 group-has-[:focus-visible]/selection:opacity-0",
-              )}
-            />
-          )}
-          <Checkbox
-            checked={selected}
-            onCheckedChange={() => toggleSelected(child.id)}
-            aria-label={t(($) => $.detail.select_sub_issue_aria, {
-              identifier: child.identifier,
-            })}
-            className={cn(
-              "absolute inset-0 cursor-pointer border-foreground/20 bg-background transition-[opacity,color,background-color,border-color] duration-100 motion-reduce:transition-none after:-inset-x-1.5 after:-inset-y-2 dark:border-input dark:bg-input/30",
-              selected
-                ? "opacity-100"
-                : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100",
+        {!compact && (!guest || rowProps.priority) && (
+          <div className="group/selection relative flex h-4 w-4 shrink-0 items-center justify-center">
+            {rowProps.priority && (
+              <PriorityIcon
+                priority={child.priority}
+                className={cn(
+                  "transition-opacity",
+                  !guest &&
+                    (selected
+                      ? "opacity-0"
+                      : "group-hover/row:opacity-0 group-has-[:focus-visible]/selection:opacity-0"),
+                )}
+              />
             )}
+            {!guest && (
+              <Checkbox
+                checked={selected}
+                onCheckedChange={() => toggleSelected(child.id)}
+                aria-label={t(($) => $.detail.select_sub_issue_aria, {
+                  identifier: child.identifier,
+                })}
+                className={cn(
+                  "absolute inset-0 cursor-pointer border-foreground/20 bg-background transition-[opacity,color,background-color,border-color] duration-100 motion-reduce:transition-none after:-inset-x-1.5 after:-inset-y-2 dark:border-input dark:bg-input/30",
+                  selected
+                    ? "opacity-100"
+                    : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100",
+                )}
+              />
+            )}
+          </div>
+        )}
+        {guest ? (
+          statusIcon
+        ) : (
+          <StatusPicker
+            status={child.status}
+            onUpdate={handleUpdate}
+            projectId={child.project_id}
+            issue={child}
+            align="start"
+            trigger={statusIcon}
           />
-        </div>}
-        <StatusPicker
-          status={child.status}
-          onUpdate={handleUpdate}
-          projectId={child.project_id}
-          issue={child}
-          align="start"
-          trigger={
-            <StatusIcon
-              status={child.status}
-              category={childStatusCatalog.categoryOf(child.status)}
-              color={childStatusCatalog.colorOf(child.status)}
-              icon={childStatusCatalog.iconOf(child.status)}
-              className="h-[15px] w-[15px] shrink-0"
-            />
-          }
-        />
+        )}
         <AppLink
           href={paths.issueDetail(issueRouteRef(child))}
           aria-label={compact ? `${child.identifier} ${child.title}` : undefined}
@@ -793,47 +848,29 @@ const SubIssueRow = memo(function SubIssueRow({
           </span>
         </AppLink>
         {!compact && rowProps.dueDate && child.due_date && (
-          <DueDatePicker
-            dueDate={child.due_date}
-            onUpdate={handleUpdate}
-            align="end"
-            trigger={
-              <span
-                className={cn(
-                  "flex shrink-0 items-center gap-1 text-caption tabular-nums",
-                  !isDone && isPastDateOnly(child.due_date)
-                    ? "text-destructive"
-                    : "text-muted-foreground",
-                )}
-              >
-                <CalendarDays className="size-3" />
-                {shortDate(child.due_date, locale)}
-              </span>
-            }
-          />
+          guest ? (
+            dueDateDisplay
+          ) : (
+            <DueDatePicker
+              dueDate={child.due_date}
+              onUpdate={handleUpdate}
+              align="end"
+              trigger={dueDateDisplay}
+            />
+          )
         )}
         {!compact && rowProps.assignee && (
-          <AssigneePicker
-            assigneeType={child.assignee_type}
-            assigneeId={child.assignee_id}
-            onUpdate={handleUpdate}
-            align="end"
-            trigger={
-              child.assignee_type && child.assignee_id ? (
-                <ActorAvatar
-                  actorType={child.assignee_type}
-                  actorId={child.assignee_id}
-                  size="sm"
-                  className="shrink-0"
-                />
-              ) : (
-                <span
-                  aria-hidden
-                  className="h-5 w-5 rounded-full border border-dashed border-muted-foreground/30 shrink-0"
-                />
-              )
-            }
-          />
+          guest ? (
+            assigneeDisplay
+          ) : (
+            <AssigneePicker
+              assigneeType={child.assignee_type}
+              assigneeId={child.assignee_id}
+              onUpdate={handleUpdate}
+              align="end"
+              trigger={assigneeDisplay}
+            />
+          )
         )}
       </div>
     </IssueActionsContextMenu>
@@ -1205,7 +1242,7 @@ export function IssueDetailSkeleton({
           {/* Width and gutters match the loaded column exactly (see its
               comment), so the skeleton doesn't reflow sideways when real
               content mounts. */}
-          <div className={cn(READING_COLUMN, "px-[var(--space-sm,0.75rem)] py-[var(--space-lg,1.5rem)] space-y-6 md:px-[max(3.5rem,var(--space-xl,2rem))] md:py-[var(--space-xl,2rem)]")}>
+          <div className={cn(READING_COLUMN, ISSUE_READING_GUTTER, "py-[var(--space-lg,1.5rem)] space-y-6 md:py-[var(--detail-page-padding-y,var(--space-xl,2rem))]")}>
             {inboxItem?.title ? (
               <div className={cn("w-full leading-snug text-foreground", ISSUE_PAGE_TITLE_CLASS)}>
                 {inboxItem.title}
@@ -1324,7 +1361,10 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
       setMobileSidebarOpen(false);
     }
   }, [isMobile]);
-  const sidebarOpen = isMobile ? mobileSidebarOpen : desktopSidebarOpen;
+  const imageReply = useImageReply();
+  const dock = usePreviewDock(desktopSidebarOpen, { compact: isMobile });
+  const previewing = !isPeek && !isMobile && dock.active;
+  const sidebarOpen = isMobile ? mobileSidebarOpen : previewing ? !dock.collapsed : desktopSidebarOpen;
   const [propertiesOpen, setPropertiesOpen] = useState(true);
   const [parentIssueOpen, setParentIssueOpen] = useState(true);
   // An empty section the reader picked from the add row, shown until its form closes.
@@ -1368,6 +1408,49 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   // Read once when the container attaches, for the timeline's row height
   // estimates; 0 while it is not laid out (a hidden desktop tab).
   const [scrollContainerWidth, setScrollContainerWidth] = useState(0);
+  // Matches `@xl` (36rem) on the scroll container (`@container`) using the exact
+  // fractional content-box inline size — never rounded integer `clientWidth` —
+  // so sub-pixel widths like 575.64px stay consistent with CSS container queries
+  // and never mount the right-edge rail while the column is still in its narrow
+  // gutter tier. Unmeasured (`0`, e.g. SSR/jsdom) stays false until measured.
+  const [isNarrowDesktopPane, setIsNarrowDesktopPane] = useState(false);
+  useLayoutEffect(() => {
+    if (isMobile || isPeek || !scrollContainerEl) {
+      setIsNarrowDesktopPane(false);
+      return;
+    }
+    const readContentInlineWidth = (entry?: ResizeObserverEntry): number => {
+      const boxInline = entry?.contentBoxSize?.[0]?.inlineSize;
+      if (typeof boxInline === "number" && boxInline > 0) return boxInline;
+      const rectWidth = entry?.contentRect?.width;
+      if (typeof rectWidth === "number" && rectWidth > 0) return rectWidth;
+      const rect = scrollContainerEl.getBoundingClientRect();
+      if (rect.width > 0) {
+        const cs = getComputedStyle(scrollContainerEl);
+        const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+        const scrollbarX = Math.max(
+          0,
+          scrollContainerEl.offsetWidth - scrollContainerEl.clientWidth - Math.round(borderX),
+        );
+        return Math.max(0, rect.width - borderX - scrollbarX);
+      }
+      return scrollContainerEl.clientWidth;
+    };
+    const measure = (entries?: ResizeObserverEntry[]) => {
+      const width = readContentInlineWidth(entries?.[0]);
+      if (width === 0) {
+        setIsNarrowDesktopPane(false);
+        return;
+      }
+      const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      setIsNarrowDesktopPane(width < 36 * rootFontSize);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => measure(entries));
+    ro.observe(scrollContainerEl);
+    return () => ro.disconnect();
+  }, [isMobile, isPeek, scrollContainerEl]);
   // Bottom comment composer. Measured when scrolling a freshly posted comment
   // into view so its bottom lands above the composer rather than behind it.
   const composerRef = useRef<HTMLDivElement | null>(null);
@@ -1621,6 +1704,41 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     },
   });
   const { data: issue = null, isLoading: issueLoading, refetch: refetchIssue } = issueQuery;
+  const titleContainerRef = useRef<HTMLDivElement | null>(null);
+  const hasInbox = !!inbox;
+  const [inboxScrolledPastTitle, setInboxScrolledPastTitle] = useState(false);
+  useEffect(() => {
+    if (!hasInbox || !scrollContainerEl) {
+      setInboxScrolledPastTitle(false);
+      return;
+    }
+    const update = () => {
+      const titleEl = titleContainerRef.current;
+      if (titleEl) {
+        const titleRect = titleEl.getBoundingClientRect();
+        const containerRect = scrollContainerEl.getBoundingClientRect();
+        if (titleRect.height > 0 || containerRect.height > 0) {
+          const past = titleRect.bottom <= containerRect.top;
+          setInboxScrolledPastTitle((prev) => (prev === past ? prev : past));
+          return;
+        }
+      }
+      const past = scrollContainerEl.scrollTop > 48;
+      setInboxScrolledPastTitle((prev) => (prev === past ? prev : past));
+    };
+    update();
+    scrollContainerEl.addEventListener("scroll", update, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(update);
+      ro.observe(scrollContainerEl);
+      if (titleContainerRef.current) ro.observe(titleContainerRef.current);
+    }
+    return () => {
+      scrollContainerEl.removeEventListener("scroll", update);
+      ro?.disconnect();
+    };
+  }, [hasInbox, scrollContainerEl, id, sidebarOpen, issue?.title]);
   const issueReadState = useIssueReadState(wsId, id, issueQuery);
   useMarkIssueReadWhileViewing(wsId, issue?.id ?? "");
   useMarkIssueInboxReadWhileViewing(wsId, issue?.id ?? "", readsInbox);
@@ -2102,12 +2220,13 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     const pending = range.endIndex < timelineItemCountRef.current - 1;
     setTimelineTail((prev) => (prev.issueId === id && prev.pending === pending ? prev : { issueId: id, pending }));
   }, [id]);
+  const timelineTailPending = timelineTail.issueId === id && timelineTail.pending;
   // Mobile shows it only near the top of the page, where it covers the text
   // column the least; desktop shows it whenever the latest entry is more than
   // a screen away.
   const jumpToLatest = useJumpToLatest(scrollContainerEl, {
     nearTopOnly: isMobile,
-    tailPending: timelineTail.issueId === id && timelineTail.pending,
+    tailPending: timelineTailPending,
   });
   // Keyed to `away`, not `visible`: mobile hides the button past the top of
   // the page, but the reader has not reached the new comments there.
@@ -2606,11 +2725,13 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   }, [childIssuesEnabled, refetchChildIssues]);
 
   // Whether this issue has sub-issues, as opposed to "we have not looked yet".
-  // While a cached snapshot is revalidated, isSuccess alone describes the previous
-  // visit. The unsubscribe control below picks a different server write from
-  // this answer, so a defaulted or stale empty array must not count as "no
-  // sub-issues" (MUL-5714). Nor may a list that a sub-issue created
-  // elsewhere marked stale while it waits for the coalesced refresh.
+  // childIssuesOptions refetches on its first active mount, so a cached
+  // snapshot is re-fetched when the issue is opened again and isSuccess alone
+  // still describes the previous visit. The unsubscribe control below picks a
+  // different server write from this answer, so a defaulted or stale empty
+  // array must not count as "no sub-issues" (MUL-5714). Nor may a list that a
+  // sub-issue created elsewhere marked stale while it waits for the coalesced
+  // refresh.
   const childCountKnown = childIssuesLoaded && !childIssuesFetching && !childIssuesOutdated;
   // Parent's children — used to render the "x/y" progress next to the
   // "Sub-issue of …" breadcrumb under the title.
@@ -3237,7 +3358,12 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     setAutoOpenCustomProp(null);
   }, [autoOpenCustomProp]);
 
+  const toggleDock = dock.toggle;
   const handleToggleSidebar = useCallback(() => {
+    if (previewing) {
+      toggleDock();
+      return;
+    }
     if (isMobile) {
       setMobileSidebarOpen((open) => !open);
       return;
@@ -3251,7 +3377,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
       if (nextOpen) panel.expand();
       else panel.collapse();
     });
-  }, [beginDesktopSidebarToggle, isMobile, sidebarRef]);
+  }, [beginDesktopSidebarToggle, isMobile, sidebarRef, previewing, toggleDock]);
 
   const openWakeups = () => {
     setSidebarReveal("wakeups");
@@ -3409,6 +3535,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 rowProps={subIssueRowProps}
                 customProperties={subIssueCustomProps}
                 compact
+                guest={guest}
               />
             ))}
           </Fragment>
@@ -4020,7 +4147,30 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     />
   ) : null;
 
-  const showHeaderIssueActions = !guest && !isPeek && !isMobile && !sidebarOpen;
+  const showHeaderIssueActions = !inbox && !guest && !isPeek && !isMobile && (previewing || !sidebarOpen);
+  const showInboxInlineMeta = !!inbox && !guest && !isPeek && !isMobile && !sidebarOpen;
+  const showDesktopOutline = !isMobile && !isPeek && !landingChromeHeld;
+  const minimapDescription = {
+    targetId: descriptionSectionId,
+    title: issue.title,
+    onJump: () => {
+      jumpToLatest.cancel();
+      if (scrollContainerEl) scrollContainerEl.scrollTop = 0;
+    },
+  };
+  const minimapSubIssues = childIssues.length > 0 ? {
+    targetId: subIssuesSectionId,
+    done: doneChildCount,
+    total: childIssues.length,
+    onJump: () => {
+      jumpToLatest.cancel();
+      jumpToSubIssues();
+    },
+  } : undefined;
+  const handleMinimapJump = (commentId: string) => {
+    jumpToLatest.cancel();
+    jumpToMinimapTarget(commentId);
+  };
 
   const detailContent = (
     <CurrentIssueRenderContextProvider value={currentIssueRenderContext}>
@@ -4037,15 +4187,15 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
             z-30: must beat every sticky affordance pinned at the timeline's
             top-0 (comment headers z-10, resolve collapse bars z-20) — at equal
             z the later-in-DOM sticky bar paints over the find bar and orphans
-            its close button (MUL-4414). On desktop it also steps inside the
-            thread rail's right-edge strip, so an open find bar can't cover
-            the topmost ticks. */}
+            its close button (MUL-4414). When the right-edge thread rail is
+            visible, step inside its strip so an open find bar never covers the
+            topmost ticks. */}
         <AnimatePresence initial={false}>
           {find.open && (
             <FindBar
               key="find-bar"
               find={find}
-              className={cn("absolute top-14 z-30", isMobile ? "right-4" : "right-10")}
+              className={cn("absolute top-14 z-30", isMobile || isNarrowDesktopPane ? "right-4" : "right-10")}
             />
           )}
         </AnimatePresence>
@@ -4054,19 +4204,63 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
           leading={leadingAction}
           segments={breadcrumbSegments}
           leaf={
-            // The header shares its line with the actions, so a long title is
-            // cut off; hover (or focus) reveals it for the whole header width.
-            // Below the trigger, since the header sits at the top of the page.
-            <TruncatedTooltip content={headerLeafLabel} side="bottom">
-              <AppLink
-                href={paths.issueDetail(issueRouteRef(issue))}
-                className="flex min-w-0 transition-opacity hover:opacity-80"
-              >
-                <span className="truncate font-medium text-foreground">
-                  {headerLeafLabel}
-                </span>
-              </AppLink>
-            </TruncatedTooltip>
+            inbox ? (
+              // On the Inbox page the H1 title sits directly below the header,
+              // so default to the compact identifier link (opening the full
+              // issue page) and fade the title in only once the H1 has
+              // scrolled completely out of the scroll container.
+              <TooltipHint label={t(($) => $.detail.open_issue_page)} side="bottom">
+                <AppLink
+                  href={paths.issueDetail(issueRouteRef(issue))}
+                  aria-label={t(($) => $.detail.open_issue_page)}
+                  className="group inline-flex min-w-0 max-w-full overflow-hidden items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-accent @[28rem]/issue-header:-ml-1.5"
+                >
+                  <span
+                    className={cn(
+                      "min-w-0 truncate font-medium tabular-nums text-foreground",
+                      inboxScrolledPastTitle && "@[28rem]/issue-header:shrink-0",
+                    )}
+                  >
+                    {issue.identifier}
+                  </span>
+                  <AnimatePresence initial={false}>
+                    {inboxScrolledPastTitle && (
+                      <motion.span
+                        key="inbox-scrolled-title"
+                        initial={reduceMotion ? false : { opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={reduceMotion ? undefined : { opacity: 0 }}
+                        transition={{
+                          duration: reduceMotion ? 0 : UI_MOTION_DURATION.fast,
+                          ease: UI_EASE_OUT,
+                        }}
+                        className="min-w-0 truncate font-normal text-muted-foreground @max-[28rem]/issue-header:hidden"
+                      >
+                        {issue.title}
+                      </motion.span>
+                    )}
+                  </AnimatePresence>
+                  <ArrowUpRight
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 @max-[28rem]/issue-header:hidden"
+                  />
+                </AppLink>
+              </TooltipHint>
+            ) : (
+              // The header shares its line with the actions, so a long title is
+              // cut off; hover (or focus) reveals it for the whole header width.
+              // Below the trigger, since the header sits at the top of the page.
+              <TruncatedTooltip content={headerLeafLabel} side="bottom">
+                <AppLink
+                  href={paths.issueDetail(issueRouteRef(issue))}
+                  className="flex min-w-0 transition-opacity hover:opacity-80"
+                >
+                  <span className="truncate font-medium text-foreground">
+                    {headerLeafLabel}
+                  </span>
+                </AppLink>
+              </TruncatedTooltip>
+            )
           }
           actions={
             <>
@@ -4085,36 +4279,29 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                     onJump={jumpToCollaborator}
                   />
                 )}
+                <IssueQuestionHeaderChip timeline={timeline} onJump={jumpToPinnedComment} />
                 <IssueAgentHeaderChip issueId={id} onJumpToRun={jumpToRun} handoffRound={handoffRound} />
               </div>
                 <IssueWakeupHeaderChip issueId={id} onOpen={openWakeups} />
               </>
             )}
-            {/* With the properties sidebar closed, its most used controls
-                move into the header so status, assignee and quick actions
-                stay one click away — on both the issue page and Inbox. */}
+            {/* On the standalone issue page, closing the properties sidebar
+                moves status, assignee and quick actions into the header. On
+                Inbox they live inline below the H1 title instead so the header
+                stays dedicated to triage actions. */}
             {showHeaderIssueActions && (
               <div
                 data-testid="issue-header-actions"
                 className="flex min-w-0 items-center gap-0.5 after:ml-1 after:h-4 after:w-px after:bg-border"
               >
-                {inbox ? (
-                  <InboxIssueActions
-                    issue={issue}
-                    onUpdate={handleUpdateField}
-                    onMarkDuplicate={actions.openMarkDuplicate}
-                    isDuplicate={isDuplicateIssue(issue)}
-                  />
-                ) : (
-                  <IssueBarActions
-                    issue={issue}
-                    onUpdate={handleUpdateField}
-                    onMarkDuplicate={actions.openMarkDuplicate}
-                    isDuplicate={isDuplicateIssue(issue)}
-                    container="issue-header"
-                    side="bottom"
-                  />
-                )}
+                <IssueBarActions
+                  issue={issue}
+                  onUpdate={handleUpdateField}
+                  onMarkDuplicate={actions.openMarkDuplicate}
+                  isDuplicate={isDuplicateIssue(issue)}
+                  container="issue-header"
+                  side="bottom"
+                />
               </div>
             )}
             {inboxBar ? (
@@ -4126,16 +4313,16 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 <IssueSnoozeBar issue={issue} />
               </div>
             )}
-            {inbox && (
-              <IconButton
-                label={t(($) => $.detail.open_issue_page)}
-                tooltipSide="bottom"
-                className="text-muted-foreground"
-                nativeButton={false}
-                render={<AppLink href={paths.issueDetail(issueRouteRef(issue))} />}
-              >
-                <ArrowUpRight />
-              </IconButton>
+            {showDesktopOutline && isNarrowDesktopPane && (
+              <ThreadOutlineButton
+                threads={minimapThreads}
+                description={minimapDescription}
+                subIssues={minimapSubIssues}
+                scrollContainerEl={scrollContainerEl}
+                onJump={handleMinimapJump}
+                onJumpToBottom={jumpToLatest.jump}
+                tailPending={timelineTailPending}
+              />
             )}
             {!guest ? (
               <IssueDetailActionsDropdown
@@ -4169,6 +4356,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 label={t(($) => $.detail.sidebar_tooltip)}
                 shortcut={<ActionShortcutKeycaps action="toggleRightSidebar" />}
                 tooltipSide="bottom"
+                aria-expanded={sidebarOpen}
                 variant={sidebarOpen ? "secondary" : "ghost"}
                 className={sidebarOpen ? "" : "text-muted-foreground"}
                 onClick={handleToggleSidebar}
@@ -4204,7 +4392,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
             // and never reaches the chat launcher's corner (see IssuePeekHost).
             isPeek
               ? "mx-auto w-full px-6 py-5"
-              : cn(READING_COLUMN, "px-[var(--space-sm,0.75rem)] py-[var(--space-lg,1.5rem)] max-md:pb-chat-launcher md:px-[max(3.5rem,var(--space-xl,2rem))] md:py-[var(--space-xl,2rem)]"),
+              : cn(READING_COLUMN, ISSUE_READING_GUTTER, "py-[var(--space-lg,1.5rem)] max-md:pb-chat-launcher md:py-[var(--detail-page-padding-y,var(--space-xl,2rem))]"),
             // A sticky box only pins once the content overflows; on a short
             // issue the column fills the viewport so the composer still sits
             // at its bottom (see the spacer above the composer).
@@ -4231,8 +4419,9 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
               )
             }
           />
+          <IssueStandbyBanner issue={issue} guest={guest} />
           <div id={descriptionSectionId}>
-          <div data-mc="issue-title">
+          <div ref={titleContainerRef} data-mc="issue-title">
           {guest && <div className={cn("w-full leading-snug", titleSizeClass)}>{issue.title}</div>}
           {!guest && titleLazy.active && (
             <div className={titleLazy.ready ? undefined : "hidden"}>
@@ -4338,6 +4527,30 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
               )}
             />
           ) : null}
+
+          {showInboxInlineMeta && (
+            <div
+              data-testid="inbox-inline-meta"
+              className="-ml-2 mt-2 flex flex-wrap items-center gap-0.5"
+            >
+              <InboxIssueActions
+                issue={issue}
+                onUpdate={handleUpdateField}
+                onMarkDuplicate={actions.openMarkDuplicate}
+                isDuplicate={isDuplicateIssue(issue)}
+                container="inbox-inline"
+              />
+              {breadcrumbProject && (
+                <AppLink
+                  href={paths.projectDetail(breadcrumbProject.id)}
+                  className="inline-flex h-7 max-w-48 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <ProjectIcon project={breadcrumbProject} size="sm" />
+                  <span className="truncate">{breadcrumbProject.title}</span>
+                </AppLink>
+              )}
+            </div>
+          )}
 
           {parentIssue && !issue.source_context && (
             <AppLink
@@ -4604,7 +4817,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                   />}
                   {!guest && !issueClosed && (
                     <span className="ml-1 flex min-w-0 items-center gap-0.5 empty:hidden">
-                      <SystemWakeupChips workspaceId={wsId} issueId={issue.id} />
+                      <SystemWakeupChips workspaceId={wsId} issueId={issue.id} issueStatus={issue.status} />
                     </span>
                   )}
                   <div className="ml-auto flex items-center gap-0.5">
@@ -4629,11 +4842,13 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
 
                 {/* Inline batch toolbar — appears next to the rows when
                     selections exist, instead of as a far-away fixed bar. */}
-                <BatchActionToolbar
-                  issues={childIssues}
-                  placement="inline"
-                  clearSelectionOnApply
-                />
+                {!guest && (
+                  <BatchActionToolbar
+                    issues={childIssues}
+                    placement="inline"
+                    clearSelectionOnApply
+                  />
+                )}
 
                 {/* List */}
                 <IssueSidebarCollapsible open={!subIssuesCollapsed}>
@@ -4669,6 +4884,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                                 childProgress={subIssueProgress?.get(child.id)}
                                 rowProps={subIssueRowProps}
                                 customProperties={subIssueCustomProps}
+                                guest={guest}
                               />
                             ))}
                             {items.length > firstScreen && (
@@ -4690,7 +4906,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
             );
           })()}
 
-          <div className="my-8 border-t" />
+          <div className="my-[var(--detail-section-gap,2rem)] border-t" />
 
           {/* Activity / Comments */}
           <div data-mc="issue-activity" data-comment-images={commentImageLayout}>
@@ -4976,6 +5192,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
           )}
           <div
             ref={composerRef}
+            data-issue-composer=""
             data-sticky-composer={stickyComposer || undefined}
             data-comment-images={commentImageLayout}
             className={cn(
@@ -4983,7 +5200,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
               stickyComposer &&
                 "sticky bottom-0 z-10 bg-background pb-4 before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-4 before:bg-gradient-to-t before:from-background before:to-transparent",
               // Mirrors the column's bottom padding; the composer is never sticky below `md`.
-              stickyComposer && (isPeek ? "-mb-5" : "-mb-[var(--space-xl,2rem)]"),
+              stickyComposer && (isPeek ? "-mb-5" : "-mb-[var(--detail-page-padding-y,var(--space-xl,2rem))]"),
             )}
           >
             {/* key={id}: web's /issues/[id] route doesn't remount on
@@ -4995,19 +5212,22 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
               <ComposerDock className="bottom-full mb-3" jump={jumpToLatestButton} />
             )}
             {(desktopPage || !landingChromeHeld) && (
-              <CommentInput
-                key={id}
-                issueId={id}
-                onSubmit={submitComment}
-                optimistic
-                onOptimisticSend={() => {
-                  const latest = usePendingCommentsStore.getState().byIssue[id]?.at(-1);
-                  if (latest) scrollToTimelineBottom(latest.clientId);
-                }}
-                annotationComposer={descriptionAnnotations.composer}
-                onAccepted={handleOptimisticCommentAccepted}
-                onEditAnnotation={(annotationId) => descriptionAnnotations.editAnnotation(annotationId, true)}
-              />
+              <ReplyComposer reply={isPeek ? null : imageReply}>
+                <CommentInput
+                  key={id}
+                  issueId={id}
+                  onSubmit={submitComment}
+                  optimistic
+                  onOptimisticSend={() => {
+                    imageReply.dismiss.current?.();
+                    const latest = usePendingCommentsStore.getState().byIssue[id]?.at(-1);
+                    if (latest) scrollToTimelineBottom(latest.clientId);
+                  }}
+                  annotationComposer={descriptionAnnotations.composer}
+                  onAccepted={handleOptimisticCommentAccepted}
+                  onEditAnnotation={(annotationId) => descriptionAnnotations.editAnnotation(annotationId, true)}
+                />
+              </ReplyComposer>
             )}
           </div>
         </div>
@@ -5015,32 +5235,22 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
 
         {/* Thread quick-jump rail — rides the scroll container's right edge,
             next to the scrollbar, where the pointer already is while
-            scrolling (MUL-4522). right-3 is the inset that works in both
-            scrollbar modes: it clears a classic scrollbar's ~11px gutter,
-            and the rail's own 20px width lands it exactly on the content
-            column's px-8 padding when the gutter is 0 (overlay scrollbars),
-            so it covers neither the scrollbar nor body text. It also clears
-            the resize handle's 4px drag strip at the panel edge. Hover
-            opens the outline; clicking jumps to a section or comment. Hidden on mobile: no
-            hover, and the gutter is too tight. */}
-        {!isMobile && !isPeek && !landingChromeHeld && (
+            scrolling (MUL-4522). right-3 (12px) clears a classic scrollbar's
+            10px track on one side, and the 18px hit strip / peak wave stays
+            within 12–30px of the panel edge — leaving 10px resting and 4px
+            active clearance against the reading column's 34px symmetric visual
+            margin in both classic and overlay scrollbar modes. Below `@xl`
+            (576px) the rail hides and yields to `ThreadOutlineButton` in the
+            header so narrow split panes stay symmetrically compact. */}
+        {showDesktopOutline && !isNarrowDesktopPane && (
           <ThreadMinimap
             threads={minimapThreads}
-            description={{
-              targetId: descriptionSectionId,
-              title: issue.title,
-              onJump: () => {
-                if (scrollContainerEl) scrollContainerEl.scrollTop = 0;
-              },
-            }}
-            subIssues={childIssues.length > 0 ? {
-              targetId: subIssuesSectionId,
-              done: doneChildCount,
-              total: childIssues.length,
-              onJump: jumpToSubIssues,
-            } : undefined}
+            description={minimapDescription}
+            subIssues={minimapSubIssues}
             scrollContainerEl={scrollContainerEl}
-            onJump={jumpToMinimapTarget}
+            onJump={handleMinimapJump}
+            onJumpToBottom={jumpToLatest.jump}
+            tailPending={timelineTailPending}
             className="absolute bottom-0 right-3 top-12"
           />
         )}
@@ -5054,34 +5264,44 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   // open into one sequence. The versions provider lets each comment's file
   // cards mark a re-uploaded file `v2`.
   const withPreview = (layout: ReactNode) => (
-    <PreviewSequenceProvider
-      items={previewSequence}
-      describeItem={describeDeliverable}
-      onOpenOverview={openOverviewFromViewer}
-      onOpened={deliverableLink.onViewerOpened}
-      onClosed={deliverableLink.onViewerClosed}
-    >
-      <AttachmentVersionsProvider files={deliverableFiles}>{layout}</AttachmentVersionsProvider>
-      {openDeliverable && (
-        <OpenDeliverableOnLoad
-          name={openDeliverable}
+    <ImageReplyContext value={isPeek ? null : {
+      ...imageReply,
+      issue: issue.identifier,
+      focus: () => composerFocusFor(id)?.(),
+    }}>
+      <PreviewSequenceProvider
+        items={previewSequence}
+        scope={issueId}
+        editableBlockId={DESCRIPTION_BLOCK_ID}
+        fullscreen={overview.open || !!openDeliverable}
+        dock={isPeek ? undefined : dock}
+        describeItem={describeDeliverable}
+        onOpenOverview={openOverviewFromViewer}
+        onOpened={deliverableLink.onViewerOpened}
+        onClosed={deliverableLink.onViewerClosed}
+      >
+        <AttachmentVersionsProvider files={deliverableFiles}>{layout}</AttachmentVersionsProvider>
+        {openDeliverable && (
+          <OpenDeliverableOnLoad
+            name={openDeliverable}
+            files={deliverableFiles}
+            read={deliverableLinkRead}
+            onOpenedInViewer={deliverableLink.onOpenedInViewer}
+            onDone={onDeliverableLinkDoneStable}
+          />
+        )}
+        <DeliverablesOverview
+          open={overview.open}
+          onClose={closeOverview}
+          returnKey={overview.returnKey}
+          identifier={issue.identifier}
           files={deliverableFiles}
-          read={deliverableLinkRead}
-          onOpenedInViewer={deliverableLink.onOpenedInViewer}
-          onDone={onDeliverableLinkDoneStable}
+          commentById={commentById}
+          onLocate={locateOrigin}
+          onCopyLink={copyDeliverableLink}
         />
-      )}
-      <DeliverablesOverview
-        open={overview.open}
-        onClose={closeOverview}
-        returnKey={overview.returnKey}
-        identifier={issue.identifier}
-        files={deliverableFiles}
-        commentById={commentById}
-        onLocate={locateOrigin}
-        onCopyLink={copyDeliverableLink}
-      />
-    </PreviewSequenceProvider>
+      </PreviewSequenceProvider>
+    </ImageReplyContext>
   );
 
   // The peek has no room for the properties sidebar: its core properties are
@@ -5092,7 +5312,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
 
   if (isMobile) {
     return withPreview(
-      <div className="flex flex-1 min-h-0">
+      <div ref={dock.hostRef} className="flex flex-1 min-h-0">
         {detailContent}
         <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
           <SheetContent
@@ -5109,31 +5329,56 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   }
 
   return withPreview(
-    <ResizablePanelGroup orientation="horizontal" className="flex-1 min-h-0" defaultLayout={defaultLayout} onLayoutChanged={onLayoutChanged}>
-      <ResizablePanel id="content" minSize="50%">
-        {detailContent}
-      </ResizablePanel>
-      <ResizableHandle />
-      <ResizablePanel
-        id="sidebar"
-        {...rightSidebarPanelMotionProps}
-        data-right-sidebar-motion={desktopSidebarMotionEnabled ? "enabled" : undefined}
-        defaultSize={desktopSidebarOpen ? 320 : 0}
-        minSize={260}
-        maxSize={420}
-        collapsible
-        groupResizeBehavior="preserve-pixel-size"
-        panelRef={sidebarRef}
-        onResize={handleDesktopSidebarResize}
+    <div ref={dock.hostRef} className="group/preview relative flex min-h-0 min-w-0 flex-1">
+      {/* A preview borrows the existing column. Keep the properties scroller
+          mounted and its saved layout untouched, even when originally collapsed. */}
+      <ResizablePanelGroup
+        orientation="horizontal"
+        className={cn(
+          "flex-1 min-h-0",
+          previewing && [
+            "[&>[data-right-sidebar-panel]]:flex-[0_0_var(--preview-width)]!",
+            "[&>[data-right-sidebar-panel]]:transition-[flex-basis,flex-grow] [&>[data-right-sidebar-panel]]:duration-200 [&>[data-right-sidebar-panel]]:ease-ui-out",
+            "motion-reduce:[&>[data-right-sidebar-panel]]:transition-none group-data-[preview-resizing]/preview:[&>[data-right-sidebar-panel]]:transition-none",
+          ],
+        )}
+        style={previewing ? { "--preview-width": dock.collapsed ? "0px" : dock.width } as React.CSSProperties : undefined}
+        disabled={previewing}
+        defaultLayout={defaultLayout}
+        onLayoutChanged={previewing ? undefined : onLayoutChanged}
       >
-        {/* Sections inset their own bodies and rows, so the panel itself only
-            needs a narrow gutter. pt-2.5 centres the first 28px section
-            header on the 48px page header beside it. */}
-        <AnimatedRightSidebar open={desktopSidebarVisualOpen} motionEnabled={desktopSidebarMotionEnabled} contentClassName="px-2 pt-2.5 pb-4">
-          {sidebarContent}
-        </AnimatedRightSidebar>
-      </ResizablePanel>
-    </ResizablePanelGroup>,
+        {/* While docked the CSS split enforces its own content minimum. A
+            transiently narrow host must not clamp the saved sidebar width. */}
+        <ResizablePanel id="content" minSize={previewing ? 0 : "50%"}>
+          {detailContent}
+        </ResizablePanel>
+        <ResizableHandle className={previewing ? "invisible" : undefined} />
+        <ResizablePanel
+          id="sidebar"
+          {...rightSidebarPanelMotionProps}
+          data-right-sidebar-motion={desktopSidebarMotionEnabled ? "enabled" : undefined}
+          defaultSize={desktopSidebarOpen ? 320 : 0}
+          minSize={260}
+          maxSize={420}
+          collapsible
+          groupResizeBehavior="preserve-pixel-size"
+          panelRef={sidebarRef}
+          onResize={previewing ? undefined : handleDesktopSidebarResize}
+        >
+          {/* Sections inset their own bodies and rows, so the panel itself only
+              needs a narrow gutter. pt-2.5 centres the first 28px section
+              header on the 48px page header beside it. */}
+          <AnimatedRightSidebar
+            open={desktopSidebarVisualOpen}
+            motionEnabled={desktopSidebarMotionEnabled}
+            className={previewing ? "invisible" : undefined}
+            contentClassName="px-2 pt-2.5 pb-4"
+          >
+            {sidebarContent}
+          </AnimatedRightSidebar>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+    </div>,
   );
 }
 

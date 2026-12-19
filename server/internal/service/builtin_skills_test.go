@@ -358,17 +358,20 @@ func TestPlatformSkillDescriptionNamesEveryDomain(t *testing.T) {
 		// MUL-1"), and the description has no room left under its cap.
 		"references/dependencies.md":  "issue",
 		"references/batch-changes.md": "batch",
-		"references/mentions.md":      "mention",
-		"references/agents.md":        "agent",
-		"references/squads.md":        "squad",
-		"references/autopilots.md":    "autopilot",
-		"references/projects.md":      "project",
-		"references/runtimes.md":      "runtime",
-		"references/environments.md":  "local environment",
-		"references/skill-import.md":  "skill import",
-		"references/themes.md":        "theme",
-		"references/inbox.md":         "inbox",
-		"references/docs.md":          "docs",
+		// Asking for a decision happens inside issue work, and the brief that
+		// offers `issue question ask` already points at the command.
+		"references/questions.md":    "issue",
+		"references/mentions.md":     "mention",
+		"references/agents.md":       "agent",
+		"references/squads.md":       "squad",
+		"references/autopilots.md":   "autopilot",
+		"references/projects.md":     "project",
+		"references/runtimes.md":     "runtime",
+		"references/environments.md": "local environment",
+		"references/skill-import.md": "skill import",
+		"references/themes.md":       "theme",
+		"references/inbox.md":        "inbox",
+		"references/docs.md":         "docs",
 	}
 
 	skill, ok := findSkill(t, PlatformSkillName)
@@ -562,11 +565,12 @@ func TestPlatformSkillCoversPlatformContracts(t *testing.T) {
 				// MUL-5442: the brief's Sub-issue Creation section is a
 				// one-line map pointing here. These anchors are the demoted
 				// playbook — if they leave, the brief pointer dangles.
-				"todo starts once unblocked, backlog parks it",
+				"auto-start statuses start once unblocked, parked or unassigned waits",
 				"--status backlog",
 				"`--stage <N>`",
 				"wakes the parent assignee when a stage",
-				"multica issue status <child-id> todo",
+				"multica issue status <parked-child-id> todo",
+				"multica issue assign <unassigned-child-id> --to <agent>",
 				// MUL-8441: the brief's split rule is the short form of this
 				// section; the child-side half depends on the [Parent issue]
 				// block the daemon renders.
