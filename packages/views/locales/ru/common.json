@@ -198,5 +198,9 @@
     "daemon_upgrade_required": "Обновите демон каталога, чтобы продолжить.",
     "timeout": "Время проверки каталога истекло.",
     "retry": "Повторить"
+  },
+  "date_input": {
+    "placeholder": "Например, fri, in 2 weeks, dec 25...",
+    "invalid": "Укажите дату, например fri, in 2 weeks или dec 25."
   }
 }

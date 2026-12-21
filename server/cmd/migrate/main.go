@@ -62,6 +62,36 @@ var commentContentBigramIndex = usableIndexRequirement{
 	Extension:     "pg_bigm",
 }
 
+// Migrations 036 and 039 built these bigram indexes on the same expressions as
+// migrations 138, 141 and 142's trigram fallbacks. Title and description search
+// only uses LOWER(...) LIKE, which either opclass serves.
+var issueTitleBigramIndex = usableIndexRequirement{
+	IndexRegclass: "public.idx_issue_title_bigm",
+	TableRegclass: "public.issue",
+	AccessMethod:  "gin",
+	OperatorClass: "gin_bigm_ops",
+	Expression:    "lower(title)",
+	Extension:     "pg_bigm",
+}
+
+var projectTitleBigramIndex = usableIndexRequirement{
+	IndexRegclass: "public.idx_project_title_bigm",
+	TableRegclass: "public.project",
+	AccessMethod:  "gin",
+	OperatorClass: "gin_bigm_ops",
+	Expression:    "lower(title)",
+	Extension:     "pg_bigm",
+}
+
+var projectDescriptionBigramIndex = usableIndexRequirement{
+	IndexRegclass: "public.idx_project_description_bigm",
+	TableRegclass: "public.project",
+	AccessMethod:  "gin",
+	OperatorClass: "gin_bigm_ops",
+	Expression:    "lower(COALESCE(description, ''::text))",
+	Extension:     "pg_bigm",
+}
+
 // extensionOperatorClass names an operator class a migration writes literally
 // into a CREATE INDEX, together with the extension that must own it. A
 // migration cannot both build concurrently and swallow a missing extension in a
@@ -140,6 +170,10 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	"971_issue_wakeup_pr_checks_index":                    "idx_issue_wakeup_pr_checks_issue",
+	"925_workspace_invitation_workspace_idx":              "idx_workspace_invitation_workspace",
+	"924_feedback_workspace_idx":                          "idx_feedback_workspace",
+	"893_inbox_archived_by_issue_idx":                     "idx_inbox_archived_by_issue",
 	"877_attachment_issue_workspace_idx":                  "idx_attachment_issue_workspace",
 	"875_secret_finding_issue_idx":                        "idx_secret_finding_issue",
 	"874_secret_finding_workspace_status_idx":             "idx_secret_finding_workspace_status",
@@ -517,6 +551,28 @@ var concurrentIndexCleanups = map[string]string{
 // the retry, while a bare CREATE would stay wedged on "already exists"; both
 // cases need direction-specific cleanup before the rollback can retry safely.
 var concurrentDownIndexCleanups = map[string]string{
+	"905_drop_redundant_agent_task_queue_issue_id_index":    "idx_agent_task_queue_issue_id",
+	"906_drop_redundant_issue_project_index":                "idx_issue_project",
+	"907_drop_redundant_issue_workspace_index":              "idx_issue_workspace",
+	"908_drop_redundant_agent_runtime_workspace_index":      "idx_agent_runtime_workspace",
+	"909_drop_redundant_github_pr_workspace_index":          "idx_github_pull_request_workspace",
+	"910_drop_redundant_skill_file_skill_index":             "idx_skill_file_skill",
+	"911_drop_redundant_agent_skill_agent_index":            "idx_agent_skill_agent",
+	"912_drop_redundant_invocation_target_agent_index":      "agent_invocation_target_agent_id_idx",
+	"913_drop_redundant_agent_workspace_index":              "idx_agent_workspace",
+	"914_drop_redundant_skill_workspace_index":              "idx_skill_workspace",
+	"915_drop_redundant_member_workspace_index":             "idx_member_workspace",
+	"916_drop_redundant_squad_member_squad_index":           "idx_squad_member_squad",
+	"917_drop_task_usage_hourly_workspace_agent_time_index": "idx_task_usage_hourly_workspace_agent_time",
+	"918_drop_issue_first_executed_at_index":                "idx_issue_first_executed_at",
+	"919_drop_autopilot_run_status_index":                   "idx_autopilot_run_status",
+	"920_drop_sys_cron_exec_failed_recent_index":            "idx_sys_cron_exec_failed_recent",
+	"921_drop_agent_task_queue_originator_user_id_index":    "agent_task_queue_originator_user_id_idx",
+	"922_drop_agent_task_queue_escalation_for_index":        "idx_agent_task_queue_escalation_for",
+	"923_drop_agent_task_wakeup_terminal_index":             "agent_task_wakeup_terminal_idx",
+	"890_drop_issue_title_trgm_index":                       "idx_issue_title_trgm",
+	"891_drop_project_title_trgm_index":                     "idx_project_title_trgm",
+	"892_drop_project_description_trgm_index":               "idx_project_description_trgm",
 	"876_drop_redundant_task_usage_task_id_index":           "idx_task_usage_task_id",
 	"846_agent_name_unique_rollback_idx":                    "agent_workspace_name_unique",
 	"805_project_folder_drop_workspace_name_idx":            "uq_project_folder_workspace_name",
@@ -634,6 +690,13 @@ var upMigrationConditions = map[string]migrationCondition{
 	// fallback only after proving the preferred index has the exact usable shape;
 	// pg_bigm-less self-hosted databases keep trgm and record 371 as a no-op.
 	"371_comment_content_search_index_strategy": whenIndexUsable(commentContentBigramIndex),
+	// Same rule for the title and description fallbacks: drop each one only
+	// where its bigram twin is usable, so pg_bigm-less databases keep their only
+	// search index. Rollback rebuilds the fallback unconditionally, restoring
+	// the pre-migration state; IF NOT EXISTS makes it a no-op where it was kept.
+	"890_drop_issue_title_trgm_index":         whenIndexUsable(issueTitleBigramIndex),
+	"891_drop_project_title_trgm_index":       whenIndexUsable(projectTitleBigramIndex),
+	"892_drop_project_description_trgm_index": whenIndexUsable(projectDescriptionBigramIndex),
 	// The properties prefilter index is an optimization, not a correctness
 	// requirement: build it where pg_bigm exists and record a no-op everywhere
 	// else, rather than failing the run (and with it backend startup) on every

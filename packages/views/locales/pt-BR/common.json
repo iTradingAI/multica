@@ -198,5 +198,9 @@
     "ready": "O diretório está disponível.",
     "retry": "Tentar novamente",
     "directory": "Diretório {{number}}"
+  },
+  "date_input": {
+    "placeholder": "Tente fri, in 2 weeks, dec 25...",
+    "invalid": "Informe uma data como fri, in 2 weeks ou dec 25."
   }
 }

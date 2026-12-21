@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 // MUL-11359: an issue delete runs ListAttachmentURLsByIssueOrComments and
@@ -46,6 +48,7 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 		// The rest of DeleteIssue's graph, reduced to the columns it reads.
 		`CREATE TABLE agent_task_queue (id UUID PRIMARY KEY, issue_id UUID NOT NULL)`,
 		`CREATE TABLE issue_file_touch_backfill (run_id UUID NOT NULL)`,
+		`CREATE TABLE task_context_receipt (issue_id UUID NOT NULL, task_id UUID NOT NULL)`,
 		`CREATE TABLE issue_wakeup (id UUID PRIMARY KEY, issue_id UUID NOT NULL)`,
 		`CREATE TABLE issue_wakeup_receipt (wakeup_id UUID NOT NULL)`,
 		`CREATE TABLE issue_blocker (workspace_id UUID NOT NULL, issue_id UUID NOT NULL, blocker_issue_id UUID NOT NULL)`,
@@ -53,10 +56,16 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 	for _, table := range []string{
 		"issue_vcs_pull_request", "issue_pr_automation", "issue_pull_request_exclusion",
 		"issue_notify_cursor", "issue_environment", "issue_environment_command",
-		"issue_environment_config", "task_context_receipt",
+		"issue_environment_config",
 		"issue_description_collab_state", "issue_description_revision",
 	} {
 		statements = append(statements, `CREATE TABLE `+table+` (issue_id UUID NOT NULL)`)
+	}
+	for _, table := range []string{
+		"task_usage", "task_message", "task_token", "channel_outbound_card_message",
+		"lark_outbound_card_message", "channel_task_delivery", "chat_draft_restore",
+	} {
+		statements = append(statements, `CREATE TABLE `+table+` (task_id UUID NOT NULL)`)
 	}
 	// 2,000 issues, each with 5 comments, 3 description attachments, one
 	// attachment per comment, 10 capabilities, 3 supplements, 3 unread markers
@@ -83,11 +92,15 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 		 FROM generate_series(1, 2000) i, generate_series(1, 5) e`,
 	)
 	// The fork also clears file evidence for the target issue and its runs.
-	fileEvidenceTables := []string{"file_touch_execution", "issue_file_touch_pending", "issue_file_touch_event", "issue_file_touches"}
-	for _, table := range fileEvidenceTables {
+	fileEvidenceTables := map[string]string{
+		"file_touch_execution": "task_id", "issue_file_touch_pending": "run_id",
+		"issue_file_touch_event": "run_id", "issue_file_touches": "run_id",
+	}
+	for table, taskColumn := range fileEvidenceTables {
+		// These stand-alone rows exercise the final issue-keyed sweep.
 		statements = append(statements,
-			`CREATE TABLE `+table+` (issue_id UUID NOT NULL)`,
-			`INSERT INTO `+table+` SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
+			`CREATE TABLE `+table+` (issue_id UUID NOT NULL, `+taskColumn+` UUID NOT NULL)`,
+			`INSERT INTO `+table+` SELECT md5('issue-' || i)::uuid, gen_random_uuid() FROM generate_series(7, 8) i`,
 		)
 	}
 	statements = append(statements,
@@ -131,6 +144,10 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 	// issue still belongs to issue 7's comment, as it did with the OR.
 	var target, workspace string
 	if err := pool.QueryRow(ctx, `SELECT id::text, workspace_id::text FROM issue WHERE id = md5('issue-7')::uuid`).Scan(&target, &workspace); err != nil {
+		t.Fatal(err)
+	}
+	var targetTask pgtype.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM agent_task_queue WHERE issue_id = $1`, target).Scan(&targetTask); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO attachment (issue_id, comment_id, url)
@@ -217,15 +234,19 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 			"task_supplement":            "issue_id = $1",
 			"issue_unread":               "issue_id = $1",
 			"issue_child_event":          "parent_id = $1 OR child_id = $1",
-			"issue_file_touch_backfill":  "run_id IN (SELECT id FROM agent_task_queue WHERE issue_id = $1)",
+			"issue_file_touch_backfill":  "run_id = $1",
 		}
-		for _, table := range fileEvidenceTables {
+		for table := range fileEvidenceTables {
 			predicates[table] = "issue_id = $1"
 		}
 		for table, predicate := range predicates {
+			var id any = target
+			if table == "issue_file_touch_backfill" {
+				id = targetTask
+			}
 			var own, total int
 			if err := pool.QueryRow(ctx,
-				`SELECT count(*) FILTER (WHERE `+predicate+`), count(*) FROM `+table, target,
+				`SELECT count(*) FILTER (WHERE `+predicate+`), count(*) FROM `+table, id,
 			).Scan(&own, &total); err != nil {
 				t.Fatal(err)
 			}
@@ -234,6 +255,10 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 		return counts
 	}
 	before := countRows()
+	// The issue handler purges task batches before the final issue delete.
+	if err := db.New(pool).DeleteTaskBatch(ctx, []pgtype.UUID{targetTask}); err != nil {
+		t.Fatalf("delete target task batch: %v", err)
+	}
 	if _, err := pool.Exec(ctx, deleteQuery, target, workspace); err != nil {
 		t.Fatalf("delete issue: %v", err)
 	}

@@ -282,8 +282,8 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	case "delete-first":
 		writerGate.release()
 		seedTurnDeletionCursor(t, f, issue)
-		// The author already subscribes, so subscription insertion's foreign
-		// key check cannot take the issue lock before the cursor listener does.
+		// Even an existing subscription now takes the issue lock before checking
+		// for a conflict, so the full event waits in AddIssueSubscriber first.
 		f.Exec(t, "INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason) VALUES ($1, 'agent', $2, 'commenter')",
 			issue, comment.ActorID)
 		if settled {
@@ -296,9 +296,25 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		startDelete()
 		deletePID := awaitTurnStep(t, ctx, deleteGate.arrived, route.deleteLock)
 		startWriter()
+		var notificationDone chan struct{}
+		if route.name == "issue" {
+			assertTurnQueryBlocked(t, ctx, "turn-cursor-writer", "AddIssueSubscriber", deletePID)
+			// Exercise the notification listener independently to also verify
+			// its cursor lock while the same issue deletion is in flight.
+			notificationBus := events.New()
+			registerNotificationListeners(notificationBus, listenerPool)
+			notificationDone = make(chan struct{}, 1)
+			workers.Go(func() {
+				notificationBus.Publish(comment)
+				notificationDone <- struct{}{}
+			})
+		}
 		assertTurnQueryBlocked(t, ctx, "turn-cursor-writer", route.listenerLock, deletePID)
 		deleteGate.release()
 		awaitTurnStep(t, ctx, writerDone, "writer after deletion")
+		if notificationDone != nil {
+			awaitTurnStep(t, ctx, notificationDone, "notification listener after deletion")
+		}
 	case "writer-first":
 		startWriter()
 		writerPID := awaitTurnStep(t, ctx, writerGate.arrived, upsert)

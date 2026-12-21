@@ -198,5 +198,9 @@
     "ready": "Le répertoire est disponible.",
     "retry": "Réessayer",
     "directory": "Répertoire {{number}}"
+  },
+  "date_input": {
+    "placeholder": "Essayez fri, in 2 weeks, dec 25...",
+    "invalid": "Indiquez une date comme fri, in 2 weeks ou dec 25."
   }
 }
