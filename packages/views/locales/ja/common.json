@@ -198,5 +198,9 @@
     "ready": "ディレクトリは利用可能です。",
     "retry": "再試行",
     "directory": "ディレクトリ {{number}}"
+  },
+  "date_input": {
+    "placeholder": "例: fri、in 2 weeks、dec 25...",
+    "invalid": "fri、in 2 weeks、dec 25 などの日付を入力してください。"
   }
 }

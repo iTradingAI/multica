@@ -58,12 +58,12 @@ func TestCreateWorkspace_DoesNotMarkOnboarded(t *testing.T) {
 
 	ctx := context.Background()
 	const slug = "handler-tests-onboarded-null"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 	// Ensure the test user starts un-onboarded so the assertion is meaningful.
 	_, _ = testPool.Exec(ctx, `UPDATE "user" SET onboarded_at = NULL WHERE id = $1`, testUserID)
 
 	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE slug = $1`, slug)
+		_, _ = testPool.Exec(context.Background(), testutil.DeleteWorkspaceBySlug, slug)
 		_, _ = testPool.Exec(context.Background(), `UPDATE "user" SET onboarded_at = NULL WHERE id = $1`, testUserID)
 	})
 
@@ -91,8 +91,8 @@ func TestCreateWorkspace_DisabledByConfig(t *testing.T) {
 
 	const slug = "handler-tests-disabled-create"
 	ctx := context.Background()
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
-	dbfx.Cleanup(t, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
+	dbfx.Cleanup(t, testutil.DeleteWorkspaceBySlug, slug)
 
 	prev := testHandler.cfg
 	testHandler.cfg = Config{
@@ -151,8 +151,8 @@ func TestCreateWorkspace_AllowedEmails(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			slug := fmt.Sprintf("handler-tests-create-allowlist-%d", i)
-			_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE slug = $1`, slug)
-			dbfx.Cleanup(t, `DELETE FROM workspace WHERE slug = $1`, slug)
+			_, _ = testPool.Exec(context.Background(), testutil.DeleteWorkspaceBySlug, slug)
+			dbfx.Cleanup(t, testutil.DeleteWorkspaceBySlug, slug)
 
 			prev := testHandler.cfg
 			cfg := tc.cfg
@@ -189,7 +189,7 @@ func TestDeleteWorkspace_RequiresOwner(t *testing.T) {
 	ctx := context.Background()
 
 	const slug = "handler-tests-delete-403"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":        "Handler Test Delete 403",
@@ -220,7 +220,7 @@ func TestDeleteWorkspace_OwnerSucceeds(t *testing.T) {
 	ctx := context.Background()
 
 	const slug = "handler-tests-delete-ok"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":        "Handler Test Delete OK",
@@ -588,7 +588,7 @@ func TestDeleteWorkspace_PreservesOtherWorkspaceData(t *testing.T) {
 	const cursorComment = "00000000-0000-4000-8000-000000000615"
 
 	_, _ = testPool.Exec(ctx, `DELETE FROM channel_media_pending_object WHERE storage_key IN ($1, $2)`, targetMediaKey, neighborMediaKey)
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug IN ($1, $2)`, targetSlug, neighborSlug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspacesWhere("slug IN ($1, $2)"), targetSlug, neighborSlug)
 
 	var targetWorkspaceID, neighborWorkspaceID string
 	dbfx.QueryRow(t, `
@@ -605,7 +605,7 @@ RETURNING id
 		for _, workspaceID := range []string{targetWorkspaceID, neighborWorkspaceID} {
 			_, _ = testPool.Exec(context.Background(), "DELETE FROM issue_notify_cursor WHERE workspace_id = $1", workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM daemon_registration_identity WHERE workspace_id = $1`, workspaceID)
-			_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, workspaceID)
+			_, _ = testPool.Exec(context.Background(), testutil.DeleteWorkspaceByID, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly_dirty WHERE workspace_id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM runtime_profile WHERE workspace_id = $1`, workspaceID)
 			_, _ = testPool.Exec(context.Background(), `DELETE FROM channel_media_pending_object WHERE workspace_id = $1`, workspaceID)
@@ -621,16 +621,18 @@ VALUES ($1, $2, 'owner')
 		workspaceID string
 		mediaKey    string
 		issueID     string
+		daemonID    string
 	}
 	fixtures := []*tenantFixture{
 		{workspaceID: targetWorkspaceID, mediaKey: targetMediaKey},
 		{workspaceID: neighborWorkspaceID, mediaKey: neighborMediaKey},
 	}
 	for _, fixture := range fixtures {
-		dbfx.Exec(t, `
+		dbfx.QueryRow(t, `
 INSERT INTO daemon_registration_identity (workspace_id, daemon_id, owner_id)
 VALUES ($1, gen_random_uuid()::text, $2)
-`, fixture.workspaceID, testUserID)
+RETURNING daemon_id
+`, fixture.workspaceID, testUserID).Scan(&fixture.daemonID)
 		dbfx.QueryRow(t, `
 INSERT INTO issue (workspace_id, title, creator_type, creator_id)
 VALUES ($1, 'Workspace delete tenant isolation', 'member', $2)
@@ -691,6 +693,16 @@ SELECT COUNT(*) FROM `+table+` WHERE `+predicate+` = $1
 		}
 	}
 
+	if count := dbfx.Count(t, "SELECT count(*) FROM daemon_registration_identity WHERE workspace_id = $1", targetWorkspaceID); count != 0 {
+		t.Fatalf("target daemon identities = %d, want 0", count)
+	}
+	var neighborOwner string
+	dbfx.QueryRow(t, "SELECT owner_id FROM daemon_registration_identity WHERE workspace_id = $1 AND daemon_id = $2",
+		neighborWorkspaceID, fixtures[1].daemonID).Scan(&neighborOwner)
+	if neighborOwner != testUserID {
+		t.Fatalf("neighbor daemon identity owner = %s, want %s", neighborOwner, testUserID)
+	}
+
 	var neighborMediaState string
 	dbfx.QueryRow(t, `
 SELECT state
@@ -723,7 +735,7 @@ func TestUpdateWorkspace_AvatarURL(t *testing.T) {
 	ctx := context.Background()
 
 	const slug = "handler-tests-avatar-url"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":        "Handler Test Avatar URL",
@@ -791,7 +803,7 @@ func TestUpdateWorkspace_NotifiesDaemonsOnSettingsChange(t *testing.T) {
 	ctx := context.Background()
 
 	const slug = "handler-tests-settings-notify"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":        "Handler Test Settings Notify",
@@ -837,7 +849,7 @@ func TestUpdateWorkspace_ReposValidation(t *testing.T) {
 	ctx := context.Background()
 
 	const slug = "handler-tests-repos-validation"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":        "Handler Test Repos Validation",
@@ -921,7 +933,7 @@ func setupRevocationFixture(t *testing.T, slug, daemonID string) revocationFixtu
 	t.Helper()
 	ctx := context.Background()
 
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":         "Revocation " + slug,
@@ -947,8 +959,8 @@ INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'owner')
 	// agent, member, daemon_token), then user (whose deletion would
 	// otherwise be blocked by agent.owner_id / agent_runtime.owner_id FKs).
 	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, wsID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, targetUserID)
+		_, _ = testPool.Exec(context.Background(), testutil.DeleteWorkspaceByID, wsID)
+		_, _ = testPool.Exec(context.Background(), testutil.DeleteUserByID, targetUserID)
 	})
 
 	memberID := dbfx.Insert(t, "member", testutil.Cols{
@@ -1437,7 +1449,7 @@ func TestDeleteMember_CancelsDeferredTasks(t *testing.T) {
 func TestDeleteMember_NoRuntimes_DeletesMember(t *testing.T) {
 	ctx := context.Background()
 	const slug = "handler-tests-revoke-no-runtimes"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
 
 	wsID := dbfx.Insert(t, "workspace", testutil.Cols{
 		"name":         "Revocation no runtimes",
@@ -1455,8 +1467,8 @@ INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'owner')
 		"email": "revocation-no-runtimes@multica.ai",
 	})
 	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id = $1`, wsID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, targetUserID)
+		_, _ = testPool.Exec(context.Background(), testutil.DeleteWorkspaceByID, wsID)
+		_, _ = testPool.Exec(context.Background(), testutil.DeleteUserByID, targetUserID)
 	})
 
 	memberID := dbfx.Insert(t, "member", testutil.Cols{
@@ -1612,8 +1624,8 @@ func TestCreateWorkspace_ChineseNameDerivesPrefixFromSlug(t *testing.T) {
 
 	ctx := context.Background()
 	const slug = "handler-tests-frontend-team"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
-	dbfx.Cleanup(t, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
+	dbfx.Cleanup(t, testutil.DeleteWorkspaceBySlug, slug)
 
 	req := newRequest("POST", "/api/workspaces", map[string]any{
 		"name": "前端团队",
@@ -1640,8 +1652,8 @@ func TestCreateWorkspace_HonorsExplicitIssuePrefix(t *testing.T) {
 
 	ctx := context.Background()
 	const slug = "handler-tests-explicit-prefix"
-	_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
-	dbfx.Cleanup(t, `DELETE FROM workspace WHERE slug = $1`, slug)
+	_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
+	dbfx.Cleanup(t, testutil.DeleteWorkspaceBySlug, slug)
 
 	req := newRequest("POST", "/api/workspaces", map[string]any{
 		"name":         "前端团队",
@@ -1677,8 +1689,8 @@ func TestCreateWorkspace_RejectsInvalidIssuePrefix(t *testing.T) {
 		t.Run(label, func(t *testing.T) {
 			slug := "handler-tests-bad-prefix-" + label
 			ctx := context.Background()
-			_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE slug = $1`, slug)
-			dbfx.Cleanup(t, `DELETE FROM workspace WHERE slug = $1`, slug)
+			_, _ = testPool.Exec(ctx, testutil.DeleteWorkspaceBySlug, slug)
+			dbfx.Cleanup(t, testutil.DeleteWorkspaceBySlug, slug)
 
 			req := newRequest("POST", "/api/workspaces", map[string]any{
 				"name":         "Prefix Validation Probe",
