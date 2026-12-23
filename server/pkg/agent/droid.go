@@ -270,9 +270,6 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			// task deadline cannot erase a verified completion and process exit.
 			runErr = runCtx.Err()
 			ctxDone = nil
-			if waitCh == nil && ((state.sawCompletion && exitErr == nil && scanErr == nil) || state.failed) && runErr == nil {
-				terminalObserved.Store(true)
-			}
 			signalProcessGroup(cmd, syscall.SIGKILL)
 			_ = stdin.Close()
 			setDrainDeadline()
@@ -336,8 +333,11 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		// authoritative after a clean exit. Do not let the shared finalizer's
 		// teardown tolerance hide a crash, cancellation, or truncated stream.
 		terminal := streamTerminalState{
-			sawResult: state.sawCompletion && exitErr == nil && runErr == nil && scanErr == nil, finalResultText: state.finalText,
+			sawResult: state.sawCompletion && exitObserved && exitErr == nil && runErr == nil && scanErr == nil, finalResultText: state.finalText,
 			resultIsError: state.failed, scanErr: scanErr,
+		}
+		if terminal.sawResult || (state.failed && exitObserved && runErr == nil) {
+			terminalObserved.Store(true)
 		}
 		if state.failed {
 			terminal.finalResultText = state.errorText
