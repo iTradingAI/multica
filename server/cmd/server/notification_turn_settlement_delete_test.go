@@ -427,6 +427,7 @@ func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
 	f := newTurnDeletionWorkspace(t)
 	issue := newTurnDeletionIssue(t, f)
 	seedTurnDeletionCursor(t, f, issue)
+	scanned := readTurnDeletionCursor(t, issue)
 	cutoff := time.Now().Add(-time.Hour)
 	f.Exec(t, "UPDATE issue_notify_cursor SET pending_since = $2 WHERE issue_id = $1",
 		issue, cutoff.Add(-time.Minute))
@@ -442,12 +443,20 @@ func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := settleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
-		f.WorkspaceID, issueID, nil, cutoff)
+	result, _, err := trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, nil, optionalUUID(scanned.pending), cutoff)
 	if err != nil || result != nil {
 		t.Fatalf("stale sweep must leave the replacement pending, got %v, %v", result, err)
 	}
 	if after := readTurnDeletionCursor(t, issue); after != live {
 		t.Fatalf("stale sweep changed the cursor: before %+v, after %+v", live, after)
+	}
+	result, _, err = trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, nil, optionalUUID(live.pending), cutoff)
+	if err != nil || result != nil {
+		t.Fatalf("overdue scan must not settle the same comment after a timestamp refresh, got %v, %v", result, err)
+	}
+	if after := readTurnDeletionCursor(t, issue); after != live {
+		t.Fatalf("overdue scan changed a refreshed cursor: before %+v, after %+v", live, after)
 	}
 }

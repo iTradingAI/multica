@@ -481,6 +481,7 @@ type AgentTaskResponse struct {
 	LeaderRoleResolved    bool                     `json:"leader_role_resolved,omitempty"`    // claim-only capability, always true here: IsLeaderTask/SquadID authoritatively answer "is this a leader run", so the daemon must not infer the role from briefing text. Servers predating it make no such promise — before #4951 they sent no is_leader_task at all, after it they sent the flag without guaranteeing a briefing — so a daemon seeing no capability keeps the legacy inference. Never rendered into a prompt; see daemon.taskIsSquadLeader (MUL-5811). Mirror field: internal/daemon/types.go, same JSON name
 	DocsEnabled           bool                     `json:"docs_enabled,omitempty"`            // always true: this server serves Docs. The daemon writes the `multica doc` and mention://doc lines into the agent brief only when true, so agents of an older server that gated Docs are not pointed at an API that answers 403. Mirror field: internal/daemon/types.go, same JSON name
 	AgentQuestionsEnabled bool                     `json:"agent_questions_enabled,omitempty"` // always true: the agent can ask a structured question with `multica issue question ask` (MUL-7067). The daemon writes that guidance into the brief only when true, so agents of an older server are never pointed at a request it would reject. Mirror field: internal/daemon/types.go, same JSON name
+	ReplyActionsEnabled   bool                     `json:"reply_actions_enabled,omitempty"`   // always true: the agent can attach built-in one-click actions via `multica issue comment add --action` (MUL-11939). Mirror field: internal/daemon/types.go, same JSON name
 	Agent                 *TaskAgentData           `json:"agent,omitempty"`
 	ConnectedApps         []ConnectedAppData       `json:"connected_apps,omitempty"` // daemon-claim only: per-run app capabilities mounted through runtime MCP overlays
 	// AppsGatewayToken is minted at claim time only when a connected CLI app
@@ -494,7 +495,8 @@ type AgentTaskResponse struct {
 	ProjectResources   []ProjectResourceData `json:"project_resources,omitempty"`   // resources attached to the project
 	CreatedAt          string                `json:"created_at"`
 	PriorSessionID     string                `json:"prior_session_id,omitempty"` // session ID from a previous task on same issue
-	PriorWorkDir       string                `json:"prior_work_dir,omitempty"`   // work_dir from a previous task on same issue
+	IsProjectMainChat  bool                  `json:"is_project_main_chat,omitempty"`
+	PriorWorkDir       string                `json:"prior_work_dir,omitempty"` // work_dir from a previous task on same issue
 	// ModelOverride snapshots the agent's persistent OpenClaw model override at
 	// claim time. Later config edits affect subsequent claims, not this payload.
 	// Mirrors internal/daemon/types.go with the same JSON name; empty for other
@@ -686,6 +688,7 @@ type AgentTaskResponse struct {
 
 	// Agent Git identity fields (MUL-10855). Omitted on legacy payloads and safe
 	// for older daemons to ignore.
+	RuntimeMode          string `json:"runtime_mode,omitempty"`
 	RuntimeOwnerID       string `json:"runtime_owner_id,omitempty"`
 	AccountableUserID    string `json:"accountable_user_id,omitempty"`
 	InitiatorGitHubLogin string `json:"initiator_github_login,omitempty"`
@@ -940,7 +943,8 @@ type TaskAgentData struct {
 // Dispatch only begins preparation, so a fallback cancelled before StartTask
 // is still unused. Keep started fallbacks and ordinary cancellations visible,
 // and retain the underlying scheduling records for audit.
-// Keep this predicate in sync with ListAgentTasks in pkg/db/queries/agent.sql.
+// Keep this predicate in sync with ListAgentTasks and GetWorkspaceAgentRunCounts
+// in pkg/db/queries/agent.sql.
 func visibleTaskHistory(tasks []db.AgentTaskQueue) []db.AgentTaskQueue {
 	return slices.DeleteFunc(tasks, func(task db.AgentTaskQueue) bool {
 		return task.EscalationForTaskID.Valid &&
