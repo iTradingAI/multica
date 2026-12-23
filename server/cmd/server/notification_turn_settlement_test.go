@@ -1642,16 +1642,20 @@ func TestTurnSettlement_PerRecipientHumanMentionIsolation(t *testing.T) {
 		publishAgentCommentEvent(bus, issueID, commentID, fx.workerA, body, "comment", &taskID)
 
 		// Fail writes for this fixture only, after the settlement transaction commits.
-		fx.f.Exec(t, `CREATE FUNCTION r12_reject_unread_write() RETURNS trigger
-			LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'R12 synthetic unread failure'; END; $$`)
+		if err := testutil.ExecDDL(t.Context(), testPool, fmt.Sprintf(`
+			CREATE FUNCTION r12_reject_unread_write() RETURNS trigger
+				LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'R12 synthetic unread failure'; END; $$;
+			CREATE TRIGGER r12_reject_unread_write BEFORE INSERT OR UPDATE ON issue_unread
+				FOR EACH ROW WHEN (NEW.issue_id = '%s'::uuid) EXECUTE FUNCTION r12_reject_unread_write();`, issueID)); err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() {
-			_, err := testPool.Exec(context.Background(), "DROP FUNCTION r12_reject_unread_write() CASCADE")
-			if err != nil {
+			if err := testutil.ExecDDL(context.Background(), testPool, `
+				DROP TRIGGER IF EXISTS r12_reject_unread_write ON issue_unread;
+				DROP FUNCTION r12_reject_unread_write();`); err != nil {
 				t.Error(err)
 			}
 		})
-		fx.f.Exec(t, fmt.Sprintf(`CREATE TRIGGER r12_reject_unread_write BEFORE INSERT OR UPDATE ON issue_unread
-			FOR EACH ROW WHEN (NEW.issue_id = '%s'::uuid) EXECUTE FUNCTION r12_reject_unread_write()`, issueID))
 		var notified []string
 		bus.Subscribe(protocol.EventIssueUnreadChanged, func(e events.Event) {
 			payload := e.Payload.(map[string]any)
@@ -1671,7 +1675,9 @@ func TestTurnSettlement_PerRecipientHumanMentionIsolation(t *testing.T) {
 			t.Fatalf("first completion delivered %d inbox rows, want 1", got)
 		}
 
-		fx.f.Exec(t, "DROP TRIGGER r12_reject_unread_write ON issue_unread")
+		if err := testutil.ExecDDL(t.Context(), testPool, "DROP TRIGGER r12_reject_unread_write ON issue_unread"); err != nil {
+			t.Fatal(err)
+		}
 		for range 2 {
 			publishTaskCompletedEvent(bus, issueID, fx.workerA, taskID)
 		}
