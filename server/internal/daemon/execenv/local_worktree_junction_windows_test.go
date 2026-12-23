@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -50,15 +49,27 @@ func TestPrepareLocalWorktreeThroughJunction(t *testing.T) {
 			}
 			defer wt.Discard(worktreeTestLogger())
 
-			if want := filepath.Join(envRoot, LocalWorktreeDirName, tc.sub); wt.WorkDir != want {
-				t.Errorf("WorkDir = %q, want %q", wt.WorkDir, want)
-			}
+			assertSameJunctionTestDirectory(t, wt.WorkDir, filepath.Join(envRoot, LocalWorktreeDirName, tc.sub))
 			if _, err := os.Stat(filepath.Join(wt.WorkDir, tc.file)); err != nil {
 				t.Errorf("worktree is missing the repository's files: %v", err)
 			}
-			if want := filepath.Join(repo, tc.sub); !strings.EqualFold(wt.SourcePath, want) {
-				t.Errorf("SourcePath = %q, want the junction target %q", wt.SourcePath, want)
-			}
+			assertSameJunctionTestDirectory(t, wt.SourcePath, filepath.Join(repo, tc.sub))
 		})
+	}
+}
+
+func assertSameJunctionTestDirectory(t *testing.T, actual, expected string) {
+	t.Helper()
+	got, err := os.Stat(actual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The runner's temp path may have an 8.3 component that preparation expands.
+	if !got.IsDir() || !os.SameFile(got, want) {
+		t.Errorf("%q and %q must resolve to the same directory", actual, expected)
 	}
 }
