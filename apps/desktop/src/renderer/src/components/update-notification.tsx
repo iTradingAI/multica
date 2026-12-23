@@ -20,6 +20,11 @@ import { useSessionPromptStore } from "@multica/core/session-prompt";
 import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
 import { Button } from "@multica/ui/components/ui/button";
 import {
+  CORNER_NOTICE_WIDTH_CLASS,
+  CornerNoticeCard,
+  useCornerNoticeStackSlot,
+} from "@multica/ui/components/ui/corner-notice";
+import {
   Popover,
   PopoverContent,
   PopoverDescription,
@@ -354,27 +359,31 @@ function CornerUpdateCardSurface({
   onLater: () => void;
   onInstall: () => Promise<void>;
 }) {
+  const { t } = useT("settings");
   const isPresent = useIsPresent();
   const titleId = useId();
   const cardRef = useRef<HTMLElement>(null);
 
+  const stackSlot = useCornerNoticeStackSlot("update", 0, cardRef, isPresent);
+
   useEffect(() => {
-    if (!isPresent) return;
+    if (!isPresent || !stackSlot.isFront) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) {
         return;
       }
+      event.preventDefault();
       onClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [isPresent, onClose]);
+  }, [isPresent, stackSlot.isFront, onClose]);
 
   // On wide windows (>= md), clicking outside the card folds it into AppRail
   // just like the previous Popover did, while ignoring temporary-yield
   // triggers (opening Floating Chat, interacting with a Sonner toast).
   useEffect(() => {
-    if (!isPresent || !dismissOnOutsideClick) return;
+    if (!isPresent || !stackSlot.isFront || !dismissOnOutsideClick) return;
     const onPointerDown = (event: PointerEvent) => {
       if (event.pointerType === "mouse" && event.button !== 0) return;
       const target = event.target;
@@ -390,7 +399,7 @@ function CornerUpdateCardSurface({
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [isPresent, dismissOnOutsideClick, onClose]);
+  }, [isPresent, stackSlot.isFront, dismissOnOutsideClick, onClose]);
 
   return (
     <motion.section
@@ -399,6 +408,7 @@ function CornerUpdateCardSurface({
       aria-labelledby={titleId}
       aria-live="polite"
       data-slot="update-notification-corner"
+      data-depth={stackSlot.depth}
       inert={!isPresent}
       initial={prefersReducedMotion ? false : { opacity: 0, y: 8, scale: 0.98 }}
       animate={{
@@ -419,20 +429,49 @@ function CornerUpdateCardSurface({
           ease: UI_EASE_IN,
         },
       }}
+      style={stackSlot.style}
       className={cn(
-        "absolute right-[var(--chat-launcher-inset)] z-50 w-[min(20rem,calc(100%-2*var(--chat-launcher-inset)))] rounded-xl bg-surface-raised p-3.5 text-popover-foreground shadow-floating ring-1 ring-floating-border",
+        "mc-notice-stack-card absolute right-[var(--chat-launcher-inset)]",
+        CORNER_NOTICE_WIDTH_CLASS,
         launcherVisible ? "above-chat-launcher" : "bottom-[var(--chat-launcher-inset)]",
         !isPresent && "pointer-events-none",
       )}
     >
-      <UpdatePromptCardBody
-        version={version}
-        label={label}
+      <CornerNoticeCard
+        badge={t(($) => $.desktop.updates.title)}
+        badgeTone="success"
+        pattern="orbit"
         titleId={titleId}
-        inPopover={false}
+        title={label}
+        body={t(($) => $.desktop.updates.banner_body, { version })}
+        closeLabel={t(($) => $.desktop.updates.banner_dismiss)}
         onClose={onClose}
-        onLater={onLater}
-        onInstall={onInstall}
+        footerLeading={
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto px-0 text-caption font-normal text-muted-foreground hover:text-foreground"
+            onClick={() => window.desktopAPI.openExternal(changelogUrl(version))}
+          >
+            {t(($) => $.desktop.updates.banner_changelog)}
+            <ArrowUpRight aria-hidden="true" className="size-3" />
+          </Button>
+        }
+        footerActions={
+          <>
+            <Button variant="ghost" size="sm" onClick={onLater}>
+              {t(($) => $.desktop.updates.banner_later)}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="mc-toast-btn border-0 text-caption"
+              onClick={onInstall}
+            >
+              {t(($) => $.desktop.updates.banner_restart)}
+            </Button>
+          </>
+        }
       />
     </motion.section>
   );
@@ -527,6 +566,7 @@ export function UpdatePromptCornerCard() {
     clearExitFallback();
     mountedInCornerRef.current = false;
     const store = useSessionPromptStore.getState();
+    store.setUpdateExiting(false);
     store.releaseCorner("update");
     store.setUpdatePending(false);
   }, [clearExitFallback]);
@@ -553,6 +593,7 @@ export function UpdatePromptCornerCard() {
     const store = useSessionPromptStore.getState();
     if (version !== null && shouldAutoOpen) {
       clearExitFallback();
+      store.setUpdateExiting(false);
       store.setUpdatePending(true);
       return;
     }
@@ -562,6 +603,7 @@ export function UpdatePromptCornerCard() {
     if (!mountedInCornerRef.current) {
       releaseCornerSlot();
     } else {
+      store.setUpdateExiting(true);
       scheduleExitReleaseFallback();
     }
   }, [
@@ -599,7 +641,7 @@ export function UpdatePromptCornerCard() {
       if (floatingChatVisibleRef.current) return false;
       const session = useSessionPromptStore.getState();
       if (session.surveyPending) return false;
-      if (session.corner !== null && session.corner !== "update") return false;
+      if (!session.canClaimCorner("update")) return false;
       return true;
     };
 

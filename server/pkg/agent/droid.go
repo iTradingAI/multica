@@ -217,8 +217,10 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
 	var terminalObserved atomic.Bool
-	waitCh := make(chan error, 1)
-	go func(done chan<- error) { done <- cmd.Wait() }(waitCh)
+	// The leader stays unreaped until the run is over, so the group can be
+	// signalled safely until then; exit.finish reports its exit status.
+	exit := watchOwnedProcessExit(cmd)
+	waitCh := exit.exited
 	inputCh := make(chan error, 1)
 	go func(done chan<- error) {
 		_, err := io.WriteString(stdin, prompt)
@@ -241,6 +243,7 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		started := time.Now()
 		state := droidStreamState{model: opts.Model}
 		var scanErr, exitErr, inputErr, runErr error
+		exitObserved := false
 		ctxDone := runCtx.Done()
 		var drain *time.Timer
 		var drainC <-chan time.Time
@@ -267,9 +270,6 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			// task deadline cannot erase a verified completion and process exit.
 			runErr = runCtx.Err()
 			ctxDone = nil
-			if waitCh == nil && ((state.sawCompletion && exitErr == nil && scanErr == nil) || state.failed) && runErr == nil {
-				terminalObserved.Store(true)
-			}
 			signalProcessGroup(cmd, syscall.SIGKILL)
 			_ = stdin.Close()
 			setDrainDeadline()
@@ -288,8 +288,8 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				} else {
 					handleDroidEvent(item.event, msgCh, &state)
 				}
-			case exitErr = <-waitCh:
-				waitCh = nil
+			case <-waitCh:
+				waitCh, exitObserved = nil, true
 				// A launch wrapper can exit before its descendant finishes the
 				// protocol. Allow trailing output, bounded even without a timeout.
 				if !cleaning {
@@ -322,13 +322,22 @@ func (b *droidBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		_ = stdout.Close()
 		_ = errR.Close()
 		_ = stdin.Close()
-		releaseProcessGroup(cmd)
+		if exitObserved {
+			exitErr = exit.finish()
+		} else {
+			// The leader never exited within the drain deadline. Reap it,
+			// and stop what it leaves, whenever it does.
+			go func() { _ = exit.finish() }()
+		}
 		// Unlike Claude's delivered-result protocol, Droid completion is only
 		// authoritative after a clean exit. Do not let the shared finalizer's
 		// teardown tolerance hide a crash, cancellation, or truncated stream.
 		terminal := streamTerminalState{
-			sawResult: state.sawCompletion && exitErr == nil && runErr == nil && scanErr == nil, finalResultText: state.finalText,
+			sawResult: state.sawCompletion && exitObserved && exitErr == nil && runErr == nil && scanErr == nil, finalResultText: state.finalText,
 			resultIsError: state.failed, scanErr: scanErr,
+		}
+		if terminal.sawResult || (state.failed && exitObserved && runErr == nil) {
+			terminalObserved.Store(true)
 		}
 		if state.failed {
 			terminal.finalResultText = state.errorText
