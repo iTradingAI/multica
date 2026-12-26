@@ -39,7 +39,7 @@ func TestCompleteTaskDispatchesSynthesizedComment(t *testing.T) {
 
 			svc := f.svc.TaskSvc
 			if tc.failOn != "" {
-				svc.Queries = db.New(failNamedQueryDBTX{DBTX: f.Pool, failOn: tc.failOn})
+				svc.TxStarter = failNamedQueryStarter{svc.TxStarter, tc.failOn}
 			}
 			var dispatched []db.Comment
 			svc.CommentTriggers = commentTriggerRecorder(func(_ context.Context, gotIssue db.Issue, gotComment db.Comment) {
@@ -92,18 +92,30 @@ func (r commentTriggerRecorder) DispatchSynthesizedCommentTriggers(ctx context.C
 	r(ctx, issue, comment)
 }
 
-// failNamedQueryDBTX fails the single-row sqlc query whose header is failOn and
-// passes everything else through.
-type failNamedQueryDBTX struct {
-	db.DBTX
+// Intercept the guard on the same transaction that writes the comment.
+type failNamedQueryStarter struct {
+	TxStarter
 	failOn string
 }
 
-func (f failNamedQueryDBTX) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+func (s failNamedQueryStarter) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.TxStarter.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return failNamedQueryTx{tx, s.failOn}, nil
+}
+
+type failNamedQueryTx struct {
+	pgx.Tx
+	failOn string
+}
+
+func (f failNamedQueryTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, f.failOn) {
 		return failedRow{}
 	}
-	return f.DBTX.QueryRow(ctx, sql, args...)
+	return f.Tx.QueryRow(ctx, sql, args...)
 }
 
 type failedRow struct{}

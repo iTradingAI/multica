@@ -1278,6 +1278,12 @@ func registerNotificationListeners(bus *events.Bus, pool *pgxpool.Pool) {
 			return
 		}
 
+		// The winning completion transaction already applied this directed
+		// result's cursor, Inbox items and mention subscriptions.
+		if e.CommentDeliveryCommitted {
+			return
+		}
+
 		// When an agent comment payload omits source_task_id, read it from the
 		// stored row so turn-settlement eligibility matches DB truth.
 		if authorType == "agent" && sourceTaskID == "" && commentID != "" {

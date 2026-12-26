@@ -40,6 +40,7 @@ func TestTurnSettlement_CompletedUnreadRecovery(t *testing.T) {
 		{name: "directed with changed audience", directed: true},
 		{name: "directed enqueue fails before first unread write", directed: true, failStage: true},
 		{name: "directed synthesized comment with a newly subscribed target", directed: true, synthesized: true},
+		{name: "directed synthesized comment with a failed enqueue", directed: true, synthesized: true, failStage: true},
 		{name: "deleted source comment", deleteComment: true},
 		{name: "newer unread attribution", newerUnread: true},
 	} {

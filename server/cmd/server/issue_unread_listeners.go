@@ -151,7 +151,8 @@ func markIssueUnreadForCompletedRun(
 				return err
 			}
 			if selected && !settleFailed && completedTask != nil && completedTask.ID.Valid {
-				// A synthesized fallback comment can first exist after task commit.
+				// Compatibility for a completion without a transactional receipt.
+				// Never turn a late directed source into a global mark.
 				capturedTaskID = completedTask.ID
 				return service.CaptureDirectedIssueCompletion(ctx, q, capturedTaskID, comment, targets, false)
 			}
