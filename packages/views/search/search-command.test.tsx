@@ -1443,11 +1443,12 @@ describe("SearchCommand", () => {
     });
 
     it("hides the parse error when a snooze control action like 'cancel' matches", async () => {
+      const snoozedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
       queryData.set(JSON.stringify(snoozedInboxOptions("ws-test").queryKey), [
         {
           issue_id: issue.id,
           item_id: "inbox-1",
-          snoozed_until: "2026-12-25T09:00:00Z",
+          snoozed_until: snoozedUntil,
           standalone: true,
         },
       ]);
