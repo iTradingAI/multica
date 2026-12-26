@@ -1308,6 +1308,19 @@ type IssueChildEvent struct {
 	ProcessedAt  pgtype.Timestamptz `json:"processed_at"`
 }
 
+type IssueCompletedUnreadRetry struct {
+	IssueID         pgtype.UUID        `json:"issue_id"`
+	SourceID        pgtype.UUID        `json:"source_id"`
+	WorkspaceID     pgtype.UUID        `json:"workspace_id"`
+	CommentID       pgtype.UUID        `json:"comment_id"`
+	AgentID         pgtype.UUID        `json:"agent_id"`
+	TaskID          pgtype.UUID        `json:"task_id"`
+	Selected        bool               `json:"selected"`
+	TargetUserIds   []pgtype.UUID      `json:"target_user_ids"`
+	EligibleUserIds []pgtype.UUID      `json:"eligible_user_ids"`
+	NextAttemptAt   pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
 type IssueDependency struct {
 	ID               pgtype.UUID `json:"id"`
 	IssueID          pgtype.UUID `json:"issue_id"`

@@ -3,15 +3,13 @@ package main
 import (
 	"context"
 	"errors"
-
-	"github.com/jackc/pgx/v5"
 	"log/slog"
 	"maps"
 	"slices"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -85,12 +83,18 @@ func markIssueUnreadForCompletedRun(
 	payload, _ := e.Payload.(map[string]any)
 	agentID, _ := payload["agent_id"].(string)
 	agentUUID := optionalUUID(agentID)
+	if settled != nil {
+		// The settlement transaction saved this comment's unread work.
+		if err := retryIssueCompletedUnread(ctx, pool, queries, bus, workspaceID, issueUUID, settled.ID); err != nil {
+			slog.Error("issue unread: failed to mark settled run", "issue_id", util.UUIDToString(issueUUID), "error", err)
+		}
+		return
+	}
 	var rows []unreadRecipient
+	var sourceID pgtype.UUID
 	err = withIssueNotifyLock(ctx, pool, queries, workspaceID, issueUUID, func(q *db.Queries) error {
 		var commentID pgtype.UUID
-		if settled != nil {
-			commentID = settled.ID
-		} else if completedTask != nil && completedTask.ID.Valid {
+		if completedTask != nil && completedTask.ID.Valid {
 			latest, lookupErr := q.LatestAgentCommentForUnread(ctx, db.LatestAgentCommentForUnreadParams{
 				IssueID: issueUUID, WorkspaceID: workspaceID, TaskID: completedTask.ID,
 			})
@@ -146,9 +150,23 @@ func markIssueUnreadForCompletedRun(
 		if settleFailed && (!commentID.Valid || selected) {
 			return nil
 		}
-		rows, err = markIssueUnreadRows(ctx, q, issueUUID, "completed", agentUUID, taskUUID, selected, targets)
-		return err
+		sourceID = commentID
+		if !sourceID.Valid && completedTask != nil {
+			sourceID = taskUUID
+		}
+		if !sourceID.Valid {
+			rows, err = markIssueUnreadRows(ctx, q, issueUUID, "completed", agentUUID, taskUUID, selected, targets, nil)
+			return err
+		}
+		return stageIssueCompletedUnread(ctx, q, db.IssueCompletedUnreadRetry{
+			IssueID: issueUUID, WorkspaceID: workspaceID, SourceID: sourceID,
+			CommentID: commentID, AgentID: agentUUID, TaskID: taskUUID,
+			Selected: selected, TargetUserIds: targets,
+		})
 	})
+	if err == nil && sourceID.Valid {
+		err = retryIssueCompletedUnread(ctx, pool, queries, bus, workspaceID, issueUUID, sourceID)
+	}
 	if err != nil {
 		slog.Error("issue unread: failed to mark completed run", "issue_id", util.UUIDToString(issueUUID), "error", err)
 		return
@@ -202,10 +220,11 @@ type unreadRecipient struct {
 	userID      pgtype.UUID
 }
 
-func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UUID, outcome string, agentID, taskID pgtype.UUID, selected bool, targets []pgtype.UUID) ([]unreadRecipient, error) {
+func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UUID, outcome string, agentID, taskID pgtype.UUID, selected bool, targets, eligible []pgtype.UUID) ([]unreadRecipient, error) {
 	if selected {
 		rows, err := q.MarkIssueUnreadForSelectedSubscribers(ctx, db.MarkIssueUnreadForSelectedSubscribersParams{
 			IssueID: issueUUID, Outcome: outcome, AgentID: agentID, TaskID: taskID, TargetUserIds: targets,
+			EligibleUserIds: eligible,
 		})
 		recipients := make([]unreadRecipient, 0, len(rows))
 		for _, row := range rows {
@@ -215,6 +234,7 @@ func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UU
 	}
 	rows, err := q.MarkIssueUnreadForSubscribers(ctx, db.MarkIssueUnreadForSubscribersParams{
 		IssueID: issueUUID, Outcome: outcome, AgentID: agentID, TaskID: taskID,
+		EligibleUserIds: eligible,
 	})
 	recipients := make([]unreadRecipient, 0, len(rows))
 	for _, row := range rows {
@@ -230,7 +250,7 @@ func publishIssueUnread(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus
 	}
 	var rows []unreadRecipient
 	err = withIssueNotifyLock(ctx, pool, queries, workspaceUUID, issueUUID, func(q *db.Queries) error {
-		rows, err = markIssueUnreadRows(ctx, q, issueUUID, outcome, agentUUID, taskUUID, false, nil)
+		rows, err = markIssueUnreadRows(ctx, q, issueUUID, outcome, agentUUID, taskUUID, false, nil, nil)
 		return err
 	})
 	if err != nil {

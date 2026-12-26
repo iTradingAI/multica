@@ -676,6 +676,9 @@ cleared_pr_exclusions AS (
 cleared_unread AS (
     DELETE FROM issue_unread WHERE issue_id IN (SELECT target.id FROM target)
 ),
+cleared_completed_unread_retries AS (
+    DELETE FROM issue_completed_unread_retry WHERE issue_id IN (SELECT target.id FROM target)
+),
 cleared_notify_cursor AS (
     DELETE FROM issue_notify_cursor WHERE issue_id IN (SELECT target.id FROM target)
 ),

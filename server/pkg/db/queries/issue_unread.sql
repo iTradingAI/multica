@@ -13,6 +13,7 @@ JOIN issue_subscriber s
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
 WHERE i.id = sqlc.arg(issue_id)
+  AND (sqlc.narg(eligible_user_ids)::uuid[] IS NULL OR s.user_id = ANY(sqlc.narg(eligible_user_ids)::uuid[]))
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,
     agent_id = EXCLUDED.agent_id,
@@ -48,6 +49,7 @@ JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
 LEFT JOIN notification_preference np
   ON np.workspace_id = i.workspace_id AND np.user_id = s.user_id
 WHERE i.id = sqlc.arg(issue_id)
+  AND (sqlc.narg(eligible_user_ids)::uuid[] IS NULL OR s.user_id = ANY(sqlc.narg(eligible_user_ids)::uuid[]))
   AND (
       s.user_id = ANY(@target_user_ids::uuid[])
       OR np.preferences->>'squad_handoffs' = 'all'

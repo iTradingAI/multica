@@ -38,6 +38,7 @@ func newTurnDeletionIssue(t *testing.T, f *testutil.Fixture) string {
 	t.Helper()
 	issue := f.Issue(t, "Turn cursor deletion")
 	f.Cleanup(t, "DELETE FROM issue_notify_cursor WHERE issue_id = $1", issue)
+	f.Cleanup(t, "DELETE FROM issue_completed_unread_retry WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM inbox_item WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM issue_unread WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM issue_subscriber WHERE issue_id = $1", issue)
@@ -278,6 +279,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	switch timing {
 	case "late":
 		seedTurnDeletionCursor(t, f, issue)
+		f.Exec(t, `INSERT INTO issue_completed_unread_retry
+			(issue_id, source_id, workspace_id, selected, target_user_ids, eligible_user_ids, next_attempt_at)
+			VALUES ($1, $1, $2, false, '{}', ARRAY[$3::uuid], now() + interval '1 hour')`, issue, f.WorkspaceID, testUserID)
 		startDelete()
 	case "delete-first":
 		writerGate.release()
@@ -353,6 +357,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		}
 		if n := f.Count(t, "SELECT count(*) FROM issue_unread WHERE issue_id = $1", issue); n != 0 {
 			t.Errorf("%s: deleted target has %d unread rows", stage, n)
+		}
+		if n := f.Count(t, "SELECT count(*) FROM issue_completed_unread_retry WHERE issue_id = $1", issue); n != 0 {
+			t.Errorf("%s: deleted target has %d completed unread retries", stage, n)
 		}
 		if route.name == "workspace" {
 			if n := f.Count(t, "SELECT count(*) FROM issue_notify_cursor WHERE workspace_id = $1", f.WorkspaceID); n != 0 {

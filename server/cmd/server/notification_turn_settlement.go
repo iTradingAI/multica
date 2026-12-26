@@ -967,6 +967,18 @@ func trySettleIssueTurn(
 		}); err != nil {
 			return err
 		}
+		// Commit the settled comment and its unread work together. The unread
+		// write still happens separately, after settlement and Inbox delivery.
+		unreadTaskID := comment.SourceTaskID
+		if !unreadTaskID.Valid {
+			unreadTaskID = excludeTaskID
+		}
+		if err := stageIssueCompletedUnread(ctx, q, db.IssueCompletedUnreadRetry{
+			IssueID: issueID, WorkspaceID: wsUUID, SourceID: comment.ID,
+			CommentID: comment.ID, AgentID: comment.AuthorID, TaskID: unreadTaskID,
+		}); err != nil {
+			return err
+		}
 		settled = &comment
 		return nil
 	}); err != nil {

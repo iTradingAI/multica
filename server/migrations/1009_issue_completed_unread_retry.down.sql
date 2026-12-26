@@ -1,0 +1,1 @@
+DROP TABLE issue_completed_unread_retry;

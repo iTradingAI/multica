@@ -130,8 +130,9 @@ JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
 LEFT JOIN notification_preference np
   ON np.workspace_id = i.workspace_id AND np.user_id = s.user_id
 WHERE i.id = $4
+  AND ($5::uuid[] IS NULL OR s.user_id = ANY($5::uuid[]))
   AND (
-      s.user_id = ANY($5::uuid[])
+      s.user_id = ANY($6::uuid[])
       OR np.preferences->>'squad_handoffs' = 'all'
   )
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
@@ -154,11 +155,12 @@ RETURNING workspace_id, user_id
 `
 
 type MarkIssueUnreadForSelectedSubscribersParams struct {
-	Outcome       string        `json:"outcome"`
-	AgentID       pgtype.UUID   `json:"agent_id"`
-	TaskID        pgtype.UUID   `json:"task_id"`
-	IssueID       pgtype.UUID   `json:"issue_id"`
-	TargetUserIds []pgtype.UUID `json:"target_user_ids"`
+	Outcome         string        `json:"outcome"`
+	AgentID         pgtype.UUID   `json:"agent_id"`
+	TaskID          pgtype.UUID   `json:"task_id"`
+	IssueID         pgtype.UUID   `json:"issue_id"`
+	EligibleUserIds []pgtype.UUID `json:"eligible_user_ids"`
+	TargetUserIds   []pgtype.UUID `json:"target_user_ids"`
 }
 
 type MarkIssueUnreadForSelectedSubscribersRow struct {
@@ -176,6 +178,7 @@ func (q *Queries) MarkIssueUnreadForSelectedSubscribers(ctx context.Context, arg
 		arg.AgentID,
 		arg.TaskID,
 		arg.IssueID,
+		arg.EligibleUserIds,
 		arg.TargetUserIds,
 	)
 	if err != nil {
@@ -207,6 +210,7 @@ JOIN issue_subscriber s
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
 WHERE i.id = $4
+  AND ($5::uuid[] IS NULL OR s.user_id = ANY($5::uuid[]))
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,
     agent_id = EXCLUDED.agent_id,
@@ -227,10 +231,11 @@ RETURNING workspace_id, user_id
 `
 
 type MarkIssueUnreadForSubscribersParams struct {
-	Outcome string      `json:"outcome"`
-	AgentID pgtype.UUID `json:"agent_id"`
-	TaskID  pgtype.UUID `json:"task_id"`
-	IssueID pgtype.UUID `json:"issue_id"`
+	Outcome         string        `json:"outcome"`
+	AgentID         pgtype.UUID   `json:"agent_id"`
+	TaskID          pgtype.UUID   `json:"task_id"`
+	IssueID         pgtype.UUID   `json:"issue_id"`
+	EligibleUserIds []pgtype.UUID `json:"eligible_user_ids"`
 }
 
 type MarkIssueUnreadForSubscribersRow struct {
@@ -248,6 +253,7 @@ func (q *Queries) MarkIssueUnreadForSubscribers(ctx context.Context, arg MarkIss
 		arg.AgentID,
 		arg.TaskID,
 		arg.IssueID,
+		arg.EligibleUserIds,
 	)
 	if err != nil {
 		return nil, err
