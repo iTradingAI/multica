@@ -801,6 +801,30 @@ func settleCompletedTask(ctx context.Context, pool *pgxpool.Pool, queries *db.Qu
 	if completedTask != nil && service.HasWakeupCheckin(*completedTask) {
 		return
 	}
+	var captured *db.DirectedIssueCompletion
+	if completedTask != nil {
+		workspaceID, parseErr := util.ParseUUID(e.WorkspaceID)
+		if parseErr != nil {
+			return
+		}
+		row, err := queries.GetDirectedIssueCompletion(ctx, db.GetDirectedIssueCompletionParams{
+			IssueID: issueUUID, WorkspaceID: workspaceID, CompletionTaskID: taskUUID,
+		})
+		switch {
+		case err == nil:
+			if !row.NextAttemptAt.Valid {
+				return
+			}
+			if row.Approved {
+				deliverDirectedIssueCompletion(ctx, pool, queries, bus, workspaceID, issueUUID, taskUUID)
+				return
+			}
+			captured = &row
+		case !errors.Is(err, pgx.ErrNoRows):
+			slog.Warn("turn settlement: read directed completion failed", "issue_id", issueID, "task_id", taskID, "error", err)
+			return
+		}
+	}
 
 	// Primary, not the replica: the handoff task or wakeup a finishing agent
 	// created just before it exited must count as active work here.
@@ -818,6 +842,7 @@ func settleCompletedTask(ctx context.Context, pool *pgxpool.Pool, queries *db.Qu
 		slog.Warn("turn settlement: active-work check failed; leaving turn pending",
 			"issue_id", issueID, "error", err)
 	case active:
+		skipDirectedIssueCompletion(ctx, queries, captured)
 		return
 	default:
 		var stillActive bool
@@ -827,10 +852,11 @@ func settleCompletedTask(ctx context.Context, pool *pgxpool.Pool, queries *db.Qu
 			slog.Warn("turn settlement: settle completed task failed",
 				"issue_id", issueID, "error", err)
 		} else if stillActive {
+			skipDirectedIssueCompletion(ctx, queries, captured)
 			return
 		}
 	}
-	markIssueUnreadForCompletedRun(ctx, pool, bus, queries, e, issueUUID, completedTask, taskUUID, settled, settleFailed)
+	markIssueUnreadForCompletedRun(ctx, pool, bus, queries, e, issueUUID, completedTask, taskUUID, settled, settleFailed, captured)
 }
 
 // trySettleIssueTurn settles the issue's pending turn once the caller has
@@ -978,6 +1004,13 @@ func trySettleIssueTurn(
 			CommentID: comment.ID, AgentID: comment.AuthorID, TaskID: unreadTaskID,
 		}); err != nil {
 			return err
+		}
+		if excludeTaskID.Valid {
+			if err := q.FinishDirectedIssueCompletion(ctx, db.FinishDirectedIssueCompletionParams{
+				IssueID: issueID, CompletionTaskID: excludeTaskID,
+			}); err != nil {
+				return err
+			}
 		}
 		settled = &comment
 		return nil

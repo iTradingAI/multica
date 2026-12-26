@@ -103,6 +103,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"issue_blocker":                      workspaceDelete,
 	"issue_dependency":                   workspaceDelete,
 	"issue_completed_unread_retry":       workspaceDelete,
+	"directed_issue_completion":          workspaceDelete,
 	"issue_description_collab_state":     workspaceDelete,
 	"issue_description_revision":         workspaceDelete,
 	"issue_label":                        workspaceDelete,

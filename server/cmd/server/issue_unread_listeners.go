@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
-	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -75,6 +73,7 @@ func markIssueUnreadForCompletedRun(
 	taskUUID pgtype.UUID,
 	settled *db.Comment,
 	settleFailed bool,
+	captured *db.DirectedIssueCompletion,
 ) {
 	workspaceID, err := util.ParseUUID(e.WorkspaceID)
 	if err != nil {
@@ -90,7 +89,14 @@ func markIssueUnreadForCompletedRun(
 		}
 		return
 	}
+	if captured != nil {
+		if !settleFailed {
+			approveDirectedIssueCompletion(ctx, pool, queries, bus, workspaceID, issueUUID, captured.CompletionTaskID)
+		}
+		return
+	}
 	var rows []unreadRecipient
+	var capturedTaskID pgtype.UUID
 	var sourceID pgtype.UUID
 	err = withIssueNotifyLock(ctx, pool, queries, workspaceID, issueUUID, func(q *db.Queries) error {
 		var commentID pgtype.UUID
@@ -140,9 +146,14 @@ func markIssueUnreadForCompletedRun(
 			if comment.SourceTaskID.Valid {
 				taskUUID = comment.SourceTaskID
 			}
-			targets, selected, err = unreadRecipientScope(ctx, q, e.WorkspaceID, util.UUIDToString(issueUUID), comment)
+			targets, selected, err = service.IssueCompletedUnreadScope(ctx, q, comment)
 			if err != nil {
 				return err
+			}
+			if selected && !settleFailed && completedTask != nil && completedTask.ID.Valid {
+				// A synthesized fallback comment can first exist after task commit.
+				capturedTaskID = completedTask.ID
+				return service.CaptureDirectedIssueCompletion(ctx, q, capturedTaskID, comment, targets, false)
 			}
 		}
 		// Preserve the generic completion dot when its scope can be confirmed.
@@ -171,48 +182,15 @@ func markIssueUnreadForCompletedRun(
 		slog.Error("issue unread: failed to mark completed run", "issue_id", util.UUIDToString(issueUUID), "error", err)
 		return
 	}
+	if capturedTaskID.Valid {
+		approveDirectedIssueCompletion(ctx, pool, queries, bus, workspaceID, issueUUID, capturedTaskID)
+	}
 	publishUnreadRows(bus, issueUUID, agentUUID, rows)
-}
-
-func unreadRecipientScope(ctx context.Context, queries *db.Queries, workspaceID, issueID string, comment db.Comment) ([]pgtype.UUID, bool, error) {
-	mentions := parseMentions(comment.Content)
-	if hasAllMention(mentions) {
-		return nil, false, nil
-	}
-	targeted := targetedMemberIDs(mentions, util.UUIDToString(comment.AuthorID))
-	recipients := slices.Collect(maps.Keys(targeted))
-	isQuestion := isAgentQuestionPayload(comment.Question)
-	if isQuestion {
-		var parentID, sourceTaskID string
-		if comment.ParentID.Valid {
-			parentID = util.UUIDToString(comment.ParentID)
-		}
-		if comment.SourceTaskID.Valid {
-			sourceTaskID = util.UUIDToString(comment.SourceTaskID)
-		}
-		var err error
-		recipients, err = resolveAgentQuestionRecipients(ctx, queries, workspaceID, issueID, targeted, parentID, sourceTaskID)
-		if err != nil {
-			return nil, true, err
-		}
-	}
-
-	if !isQuestion && !hasMemberMention(mentions) && !hasAgentMention(mentions) {
-		return nil, false, nil
-	}
-
-	targetIDs := make([]pgtype.UUID, 0, len(recipients))
-	for _, id := range recipients {
-		if parsed, err := util.ParseUUID(id); err == nil {
-			targetIDs = append(targetIDs, parsed)
-		}
-	}
-	return targetIDs, true, nil
 }
 
 func markIssueUnreadForComment(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, workspaceID string, issueUUID pgtype.UUID, comment db.Comment) {
 	event := events.Event{WorkspaceID: workspaceID}
-	markIssueUnreadForCompletedRun(ctx, pool, bus, queries, event, issueUUID, nil, comment.SourceTaskID, &comment, false)
+	markIssueUnreadForCompletedRun(ctx, pool, bus, queries, event, issueUUID, nil, comment.SourceTaskID, &comment, false, nil)
 }
 
 type unreadRecipient struct {

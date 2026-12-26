@@ -679,6 +679,9 @@ cleared_unread AS (
 cleared_completed_unread_retries AS (
     DELETE FROM issue_completed_unread_retry WHERE issue_id IN (SELECT target.id FROM target)
 ),
+cleared_directed_completions AS (
+    DELETE FROM directed_issue_completion WHERE issue_id IN (SELECT target.id FROM target)
+),
 cleared_notify_cursor AS (
     DELETE FROM issue_notify_cursor WHERE issue_id IN (SELECT target.id FROM target)
 ),

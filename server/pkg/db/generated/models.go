@@ -981,6 +981,19 @@ type DingtalkGroupRoute struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
+type DirectedIssueCompletion struct {
+	IssueID          pgtype.UUID        `json:"issue_id"`
+	CompletionTaskID pgtype.UUID        `json:"completion_task_id"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	CommentID        pgtype.UUID        `json:"comment_id"`
+	AgentID          pgtype.UUID        `json:"agent_id"`
+	TaskID           pgtype.UUID        `json:"task_id"`
+	TargetUserIds    []pgtype.UUID      `json:"target_user_ids"`
+	EligibleUserIds  []pgtype.UUID      `json:"eligible_user_ids"`
+	Approved         bool               `json:"approved"`
+	NextAttemptAt    pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
 type Doc struct {
 	ID            pgtype.UUID        `json:"id"`
 	WorkspaceID   pgtype.UUID        `json:"workspace_id"`

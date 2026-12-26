@@ -55,7 +55,7 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 	}
 	for _, table := range []string{
 		"issue_vcs_pull_request", "issue_pr_automation", "issue_pull_request_exclusion",
-		"issue_notify_cursor", "issue_completed_unread_retry", "issue_environment", "issue_environment_command",
+		"issue_notify_cursor", "issue_completed_unread_retry", "directed_issue_completion", "issue_environment", "issue_environment_command",
 		"issue_environment_config",
 		"issue_description_collab_state", "issue_description_revision",
 	} {
@@ -107,6 +107,7 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 		`INSERT INTO agent_task_queue SELECT md5('run-' || i)::uuid, md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 		`INSERT INTO issue_file_touch_backfill SELECT id FROM agent_task_queue`,
 		`INSERT INTO issue_completed_unread_retry SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
+		`INSERT INTO directed_issue_completion SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 	)
 	for _, statement := range statements {
 		if _, err := pool.Exec(ctx, statement); err != nil {
@@ -235,6 +236,7 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 			"task_supplement":              "issue_id = $1",
 			"issue_unread":                 "issue_id = $1",
 			"issue_completed_unread_retry": "issue_id = $1",
+			"directed_issue_completion":    "issue_id = $1",
 			"issue_child_event":            "parent_id = $1 OR child_id = $1",
 			"issue_file_touch_backfill":    "run_id = $1",
 		}

@@ -31,6 +31,9 @@ const (
 // backlogs of waiting issues never starve newer idle issues across ticks or
 // replicas. It runs as the issue_notify_sweep scheduler job (MUL-10967).
 func sweepPendingIssueNotifications(ctx context.Context, pool *pgxpool.Pool, queries *db.Queries, reads *dbreader.Selector, bus *events.Bus, maxSilenceClock ...time.Time) (int, error) {
+	if err := sweepDirectedIssueCompletions(ctx, pool, queries, bus); err != nil {
+		slog.Warn("issue notify sweep: recover directed completions failed", "error", err)
+	}
 	if err := sweepIssueCompletedUnreadRetries(ctx, pool, queries, bus); err != nil {
 		slog.Warn("issue notify sweep: retry completed unread failed", "error", err)
 	}

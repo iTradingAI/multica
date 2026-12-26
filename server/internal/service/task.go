@@ -5601,6 +5601,9 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			}
 			chatAssistantMsg = msg
 		}
+		if err := captureDirectedIssueCompletionForTask(ctx, qtx, t); err != nil {
+			return fmt.Errorf("capture directed issue completion: %w", err)
+		}
 		return SettleAutopilotRunsForTerminalTasks(ctx, qtx, t)
 	}); err != nil {
 		// When parallel agents race, a task may already be completed,
@@ -9329,7 +9332,7 @@ func (s *TaskService) createAgentComment(ctx context.Context, issueID, agentID p
 			rootComment = &root
 		}
 	}
-	created, err := s.Queries.CreateComment(ctx, db.CreateCommentParams{
+	params := db.CreateCommentParams{
 		ID:           dbid.NewV7(),
 		IssueID:      issueID,
 		WorkspaceID:  issue.WorkspaceID,
@@ -9339,7 +9342,29 @@ func (s *TaskService) createAgentComment(ctx context.Context, issueID, agentID p
 		Type:         commentType,
 		ParentID:     parentID,
 		SourceTaskID: sourceTaskID,
-	})
+	}
+	var created db.CreateCommentRow
+	if commentType == "comment" && sourceTaskID.Valid {
+		err = s.runInTx(ctx, func(q *db.Queries) error {
+			row, err := q.CreateComment(ctx, params)
+			if err != nil {
+				return err
+			}
+			created = row
+			task, err := q.GetAgentTask(ctx, sourceTaskID)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				return nil
+			case err != nil:
+				return err
+			case task.Status != "completed" || HasWakeupCheckin(task):
+				return nil
+			}
+			return captureDirectedIssueCompletionForComment(ctx, q, sourceTaskID, row.Comment(), true)
+		})
+	} else {
+		created, err = s.Queries.CreateComment(ctx, params)
+	}
 	if err != nil {
 		return
 	}

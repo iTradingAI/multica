@@ -4,15 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
-	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/multica-ai/multica/server/internal/attribution"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/inbox"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -130,58 +128,11 @@ func writeAgentQuestionCards(ctx context.Context, pool *pgxpool.Pool, bus *event
 //  5. whoever the run acts as, so an autopilot's question is not lost when
 //     nobody else can be named.
 func agentQuestionRecipients(ctx context.Context, queries *db.Queries, workspaceID, issueID string, targeted map[string]bool, parentID, sourceTaskID string) []string {
-	recipients, err := resolveAgentQuestionRecipients(ctx, queries, workspaceID, issueID, targeted, parentID, sourceTaskID)
+	recipients, err := service.ResolveAgentQuestionRecipients(ctx, queries, workspaceID, issueID, targeted, parentID, sourceTaskID)
 	if err != nil {
 		slog.Warn("agent question: resolve requester failed", "issue_id", issueID, "task_id", sourceTaskID, "error", err)
 	}
 	return recipients
-}
-
-func resolveAgentQuestionRecipients(ctx context.Context, queries *db.Queries, workspaceID, issueID string, targeted map[string]bool, parentID, sourceTaskID string) ([]string, error) {
-	if len(targeted) > 0 {
-		return slices.Sorted(maps.Keys(targeted)), nil
-	}
-	ws := parseUUID(workspaceID)
-	if parentID != "" {
-		if parent, err := queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{
-			ID: parseUUID(parentID), WorkspaceID: ws,
-		}); err == nil && parent.AuthorType == "member" && !parent.DeletedAt.Valid {
-			return []string{util.UUIDToString(parent.AuthorID)}, nil
-		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-	}
-	var runsAs pgtype.UUID
-	if sourceTaskID != "" {
-		facts, err := queries.GetDelegatedSubscriptionFacts(ctx, db.GetDelegatedSubscriptionFactsParams{
-			OriginTaskID: parseUUID(sourceTaskID), WorkspaceID: ws, ThroughWakeups: true,
-		})
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		if requester, ok := attribution.HumanRequester(attribution.RequesterFacts{
-			Originator:       facts.OriginatorUserID,
-			RootSource:       attribution.Source(facts.RootSource.String),
-			RootMemberWakeup: facts.RootMemberWakeup,
-		}); ok {
-			return []string{util.UUIDToString(requester)}, nil
-		}
-		runsAs = facts.OriginatorUserID
-	}
-	issue, err := queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
-		ID: parseUUID(issueID), WorkspaceID: ws,
-	})
-	switch {
-	case err != nil:
-		return nil, err
-	case issue.AssigneeType.String == "member" && issue.AssigneeID.Valid:
-		return []string{util.UUIDToString(issue.AssigneeID)}, nil
-	case issue.CreatorType == "member" && issue.CreatorID.Valid:
-		return []string{util.UUIDToString(issue.CreatorID)}, nil
-	case runsAs.Valid:
-		return []string{util.UUIDToString(runsAs)}, nil
-	}
-	return nil, nil
 }
 
 // archiveAnsweredQuestionInbox retires the agent_question items of one

@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS directed_issue_completion_due_idx;

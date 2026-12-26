@@ -731,6 +731,9 @@ deleted_unread AS (
 deleted_completed_unread_retries AS (
  DELETE FROM issue_completed_unread_retry WHERE workspace_id=$1
 ),
+deleted_directed_completions AS (
+ DELETE FROM directed_issue_completion WHERE workspace_id=$1
+),
 deleted_notify_cursors AS (
  DELETE FROM issue_notify_cursor WHERE workspace_id=$1
 ),

@@ -171,6 +171,7 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
 	"1010_issue_completed_unread_retry_due_idx":           "issue_completed_unread_retry_due_idx",
+	"1012_directed_issue_completion_due_idx":              "directed_issue_completion_due_idx",
 	"1006_qoder_session_cleanup_due_idx":                  "idx_qoder_session_cleanup_due",
 	"1005_qoder_session_cleanup_dedupe_idx":               "uq_qoder_session_cleanup_session",
 	"1003_activity_log_project_feed_idx":                  "idx_activity_log_project_feed",
