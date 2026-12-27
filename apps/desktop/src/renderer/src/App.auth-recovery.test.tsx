@@ -35,6 +35,7 @@ vi.mock("@multica/core/platform", () => ({
 
 vi.mock("@multica/core/i18n", () => ({
   pickLocale: () => "en",
+  HTML_LANG: { en: "en" },
 }));
 
 vi.mock("@multica/core/auth", () => ({
@@ -103,9 +104,9 @@ vi.mock("./pages/auth-recovery", () => ({
 vi.mock("./components/desktop-layout", () => ({
   DesktopShell: () => <div data-testid="desktop-shell" />,
 }));
-vi.mock("./components/issue-window", async () => {
+vi.mock("./components/entity-window", async () => {
   await state.issueGate;
-  return { IssueWindow: () => <div data-testid="issue-window" /> };
+  return { EntityWindow: () => <div data-testid="issue-window" /> };
 });
 vi.mock("@multica/views/platform", () => ({
   DragStrip: () => <div data-testid="drag-strip" />,

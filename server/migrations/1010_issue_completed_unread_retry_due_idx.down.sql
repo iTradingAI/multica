@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS issue_completed_unread_retry_due_idx;

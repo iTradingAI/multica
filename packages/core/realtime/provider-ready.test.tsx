@@ -10,7 +10,8 @@ import { WSProvider, useWS } from "./provider";
 vi.mock("./use-realtime-sync", () => ({ useRealtimeSync: () => {} }));
 vi.mock("../search-index/hooks", () => ({ useLocalSearchIndexSync: () => {} }));
 vi.mock("../permissions/use-current-member", () => ({ useIsGuest: () => false }));
-vi.mock("../platform/workspace-storage", () => ({
+vi.mock(import("../platform/workspace-storage"), async (importOriginal) => ({
+  ...await importOriginal(),
   getCurrentSlug: () => "test-workspace", getCurrentWsId: () => "test-workspace-id",
   subscribeToCurrentSlug: () => () => {},
 }));

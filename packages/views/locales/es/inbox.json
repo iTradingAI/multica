@@ -62,7 +62,11 @@
     "actions_aria": "Acciones de la notificación",
     "load_more": "Cargar más",
     "loading_more": "Cargando…",
-    "retry": "Reintentar"
+    "retry": "Reintentar",
+    "needs_me_title": "Requiere atención",
+    "working_title": "En curso",
+    "needs_me_caught_up": "Nada pendiente por tu parte",
+    "needs_me_caught_up_hint": "Los asuntos volverán aquí cuando terminen los agentes"
   },
   "detail": {
     "select_prompt": "Selecciona una notificación para ver los detalles",
@@ -90,8 +94,7 @@
     "autopilot_quota_portal_action": "Gestionar facturación",
     "autopilot_quota_contact_upgrade": "Pide a un propietario o administrador del espacio de trabajo que mejore el plan.",
     "autopilot_quota_contact_addon": "Pide a un propietario o administrador del espacio de trabajo que compre más ejecuciones.",
-    "autopilot_quota_contact_addon_or_upgrade": "Pide a un propietario o administrador del espacio de trabajo que compre más ejecuciones o mejore el plan.",
-    "mark_done": "Completar"
+    "autopilot_quota_contact_addon_or_upgrade": "Pide a un propietario o administrador del espacio de trabajo que compre más ejecuciones o mejore el plan."
   },
   "types": {
     "issue_assigned": "Asignada",

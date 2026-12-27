@@ -38,6 +38,8 @@ func newTurnDeletionIssue(t *testing.T, f *testutil.Fixture) string {
 	t.Helper()
 	issue := f.Issue(t, "Turn cursor deletion")
 	f.Cleanup(t, "DELETE FROM issue_notify_cursor WHERE issue_id = $1", issue)
+	f.Cleanup(t, "DELETE FROM issue_completed_unread_retry WHERE issue_id = $1", issue)
+	f.Cleanup(t, "DELETE FROM directed_issue_completion WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM inbox_item WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM issue_unread WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM issue_subscriber WHERE issue_id = $1", issue)
@@ -278,6 +280,12 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	switch timing {
 	case "late":
 		seedTurnDeletionCursor(t, f, issue)
+		f.Exec(t, `INSERT INTO issue_completed_unread_retry
+			(issue_id, source_id, workspace_id, selected, target_user_ids, eligible_user_ids, next_attempt_at)
+			VALUES ($1, $1, $2, false, '{}', ARRAY[$3::uuid], now() + interval '1 hour')`, issue, f.WorkspaceID, testUserID)
+		f.Exec(t, `INSERT INTO directed_issue_completion
+			(issue_id, completion_task_id, workspace_id, comment_id, agent_id, task_id, target_user_ids, eligible_user_ids)
+			VALUES ($1, $1, $2, $1, $3, $1, ARRAY[$4::uuid], ARRAY[$4::uuid])`, issue, f.WorkspaceID, comment.ActorID, testUserID)
 		startDelete()
 	case "delete-first":
 		writerGate.release()
@@ -354,6 +362,12 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		if n := f.Count(t, "SELECT count(*) FROM issue_unread WHERE issue_id = $1", issue); n != 0 {
 			t.Errorf("%s: deleted target has %d unread rows", stage, n)
 		}
+		if n := f.Count(t, "SELECT count(*) FROM issue_completed_unread_retry WHERE issue_id = $1", issue); n != 0 {
+			t.Errorf("%s: deleted target has %d completed unread retries", stage, n)
+		}
+		if n := f.Count(t, "SELECT count(*) FROM directed_issue_completion WHERE issue_id = $1", issue); n != 0 {
+			t.Errorf("%s: deleted target has %d directed completion receipts", stage, n)
+		}
 		if route.name == "workspace" {
 			if n := f.Count(t, "SELECT count(*) FROM issue_notify_cursor WHERE workspace_id = $1", f.WorkspaceID); n != 0 {
 				t.Errorf("%s: deleted workspace has %d cursor rows", stage, n)
@@ -427,6 +441,7 @@ func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
 	f := newTurnDeletionWorkspace(t)
 	issue := newTurnDeletionIssue(t, f)
 	seedTurnDeletionCursor(t, f, issue)
+	scanned := readTurnDeletionCursor(t, issue)
 	cutoff := time.Now().Add(-time.Hour)
 	f.Exec(t, "UPDATE issue_notify_cursor SET pending_since = $2 WHERE issue_id = $1",
 		issue, cutoff.Add(-time.Minute))
@@ -442,12 +457,20 @@ func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := settleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
-		f.WorkspaceID, issueID, nil, cutoff)
+	result, _, err := trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, nil, optionalUUID(scanned.pending), cutoff)
 	if err != nil || result != nil {
 		t.Fatalf("stale sweep must leave the replacement pending, got %v, %v", result, err)
 	}
 	if after := readTurnDeletionCursor(t, issue); after != live {
 		t.Fatalf("stale sweep changed the cursor: before %+v, after %+v", live, after)
+	}
+	result, _, err = trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, nil, optionalUUID(live.pending), cutoff)
+	if err != nil || result != nil {
+		t.Fatalf("overdue scan must not settle the same comment after a timestamp refresh, got %v, %v", result, err)
+	}
+	if after := readTurnDeletionCursor(t, issue); after != live {
+		t.Fatalf("overdue scan changed a refreshed cursor: before %+v, after %+v", live, after)
 	}
 }

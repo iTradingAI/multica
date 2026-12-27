@@ -11,7 +11,7 @@ function LargeDescriptionPreview({ markdown }: { markdown: string }) {
   const preview = useMemo(() => descriptionPreview(markdown), [markdown]);
   return (
     <div className="space-y-3" data-large-description-preview>
-      <p className="text-muted-foreground text-body-sm">{t(($) => $.large_document.notice)}</p>
+      <p className="text-muted-foreground text-label">{t(($) => $.large_document.notice)}</p>
       <Button type="button" variant="outline" size="sm" onClick={() => {
         const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
         const link = document.createElement("a");
@@ -21,7 +21,7 @@ function LargeDescriptionPreview({ markdown }: { markdown: string }) {
         // Give the browser time to consume the URL before revoking it.
         setTimeout(() => URL.revokeObjectURL(url), 1_000);
       }}>{t(($) => $.large_document.download)}</Button>
-      <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-body-sm" tabIndex={0}>
+      <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-label" tabIndex={0}>
         {preview}
       </pre>
     </div>

@@ -572,9 +572,12 @@ command = "fixture-personal-tool"
 						task.QuickCreatePrompt = "fixture issue"
 					}
 					args := []string{"-c", "windows.sandbox=elevated"}
+					root := t.TempDir()
+					authHome := CodexMcpAuthHome(root, task.AgentID)
 					env, err := Prepare(PrepareParams{
-						WorkspacesRoot: t.TempDir(), WorkspaceID: "workspace-test", TaskID: "task-test",
+						WorkspacesRoot: root, WorkspaceID: "workspace-test", TaskID: "task-test",
 						Provider: "codex", Task: task, Profile: "fixture",
+						CodexMcpAuthHome:  authHome,
 						WindowsSandboxPin: test.pin, CodexInheritUserHooks: true, CodexCustomArgs: args,
 					}, log)
 					if err != nil {
@@ -604,6 +607,14 @@ command = "fixture-personal-tool"
 								t.Errorf("unexpected %s state: %v", file, err)
 							}
 						}
+						lockDir := filepath.Join(home, codexMcpOAuthLocksDir)
+						if quick {
+							if _, err := os.Lstat(lockDir); !os.IsNotExist(err) {
+								t.Errorf("quick-create exposed the agent's MCP lock directory: %v", err)
+							}
+						} else if !sameCodexDir(lockDir, filepath.Join(authHome, codexMcpOAuthLocksDir)) {
+							t.Error("the task home does not use the agent's MCP lock directory")
+						}
 					}
 					t.Run("prepare", func(t *testing.T) { check(t, env.CodexHome) })
 					if quick {
@@ -616,6 +627,7 @@ command = "fixture-personal-tool"
 					reused := Reuse(ReuseParams{
 						WorkDir: env.WorkDir, Provider: "codex", Task: task, Profile: "fixture",
 						ResumeSessionID: "resume-fixture", WindowsSandboxPin: test.pin,
+						CodexMcpAuthHome:      authHome,
 						CodexInheritUserHooks: true, CodexCustomArgs: args,
 					}, log)
 					if reused == nil {

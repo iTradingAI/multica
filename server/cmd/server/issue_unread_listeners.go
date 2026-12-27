@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -53,34 +54,172 @@ func registerIssueUnreadListeners(bus *events.Bus, queries *db.Queries, pool *pg
 // markIssueUnreadForCompletedRun marks the issue unread once a completed run
 // leaves no active work behind. The caller has already skipped wakeup
 // check-ins and issues that still have active work.
-func markIssueUnreadForCompletedRun(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, e events.Event, issueUUID pgtype.UUID, completedTask *db.AgentTaskQueue, taskUUID pgtype.UUID) {
+//
+// When turn settlement just delivered a final squad_result comment (`settled`),
+// every active member subscriber is marked unread attributed to that settled
+// comment. Otherwise, when the completed run only produced a recipient-scoped
+// boundary comment (directed @member without @all, an addressed agent_question,
+// or an explicit @agent/@squad handoff), only the named recipients and verbose
+// squad_handoffs="all" subscribers are marked unread so quiet bystanders do not
+// see a phantom completion dot (MUL-11687).
+func markIssueUnreadForCompletedRun(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	bus *events.Bus,
+	queries *db.Queries,
+	e events.Event,
+	issueUUID pgtype.UUID,
+	completedTask *db.AgentTaskQueue,
+	taskUUID pgtype.UUID,
+	settled *db.Comment,
+	settleFailed bool,
+	captured *db.DirectedIssueCompletion,
+) {
+	workspaceID, err := util.ParseUUID(e.WorkspaceID)
+	if err != nil {
+		return
+	}
 	payload, _ := e.Payload.(map[string]any)
 	agentID, _ := payload["agent_id"].(string)
-	// When a squad leader finishes quietly with no_action on a worker's
-	// report, attribute the unread dot to the worker's run so opening the
-	// issue from the sidebar jumps straight to that report.
-	if completedTask != nil && completedTask.IsLeaderTask && completedTask.TriggerCommentID.Valid {
-		if noAction, err := service.HasSquadLeaderNoActionEvaluationForTask(ctx, queries, *completedTask); err == nil && noAction {
-			if wsUUID, parseErr := util.ParseUUID(e.WorkspaceID); parseErr == nil {
-				if trigger, err := queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{
-					ID:          completedTask.TriggerCommentID,
-					WorkspaceID: wsUUID,
-				}); err == nil && !trigger.DeletedAt.Valid && trigger.AuthorType == "agent" && trigger.AuthorID != completedTask.AgentID {
-					agentID = util.UUIDToString(trigger.AuthorID)
-					if trigger.SourceTaskID.Valid {
-						taskUUID = trigger.SourceTaskID
+	agentUUID := optionalUUID(agentID)
+	if settled != nil {
+		// The settlement transaction saved this comment's unread work.
+		if err := retryIssueCompletedUnread(ctx, pool, queries, bus, workspaceID, issueUUID, settled.ID); err != nil {
+			slog.Error("issue unread: failed to mark settled run", "issue_id", util.UUIDToString(issueUUID), "error", err)
+		}
+		return
+	}
+	if captured != nil {
+		if !settleFailed {
+			approveDirectedIssueCompletion(ctx, pool, queries, bus, workspaceID, issueUUID, captured.CompletionTaskID)
+		}
+		return
+	}
+	var rows []unreadRecipient
+	var capturedTaskID pgtype.UUID
+	var sourceID pgtype.UUID
+	err = withIssueNotifyLock(ctx, pool, queries, workspaceID, issueUUID, func(q *db.Queries) error {
+		var commentID pgtype.UUID
+		if completedTask != nil && completedTask.ID.Valid {
+			latest, lookupErr := q.LatestAgentCommentForUnread(ctx, db.LatestAgentCommentForUnreadParams{
+				IssueID: issueUUID, WorkspaceID: workspaceID, TaskID: completedTask.ID,
+			})
+			if lookupErr == nil {
+				commentID = latest.ID
+			} else if !errors.Is(lookupErr, pgx.ErrNoRows) {
+				return lookupErr
+			} else if completedTask.IsLeaderTask && completedTask.TriggerCommentID.Valid {
+				noAction, evalErr := service.HasSquadLeaderNoActionEvaluationForTask(ctx, q, *completedTask)
+				if evalErr != nil {
+					return evalErr
+				}
+				if noAction {
+					trigger, lookupErr := q.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{
+						ID: completedTask.TriggerCommentID, WorkspaceID: workspaceID,
+					})
+					if errors.Is(lookupErr, pgx.ErrNoRows) {
+						return nil
+					}
+					if lookupErr != nil {
+						return lookupErr
+					}
+					if trigger.AuthorType == "agent" && trigger.AuthorID != completedTask.AgentID {
+						commentID = trigger.ID
 					}
 				}
 			}
 		}
+		var selected bool
+		var targets []pgtype.UUID
+		if commentID.Valid {
+			comment, commentErr := q.LockLiveComment(ctx, db.LockLiveCommentParams{ID: commentID, WorkspaceID: workspaceID})
+			if errors.Is(commentErr, pgx.ErrNoRows) {
+				return nil
+			}
+			if commentErr != nil {
+				return commentErr
+			}
+			if comment.IssueID != issueUUID {
+				return nil
+			}
+			agentUUID = comment.AuthorID
+			if comment.SourceTaskID.Valid {
+				taskUUID = comment.SourceTaskID
+			}
+			targets, selected, err = service.IssueCompletedUnreadScope(ctx, q, comment)
+			if err != nil {
+				return err
+			}
+			if selected && !settleFailed && completedTask != nil && completedTask.ID.Valid {
+				// Compatibility for a completion without a transactional receipt.
+				// Never turn a late directed source into a global mark.
+				capturedTaskID = completedTask.ID
+				return service.CaptureDirectedIssueCompletion(ctx, q, capturedTaskID, comment, targets, false)
+			}
+		}
+		// Preserve the generic completion dot when its scope can be confirmed.
+		// Retry unresolved or directed work after a failed settlement check.
+		if settleFailed && (!commentID.Valid || selected) {
+			return nil
+		}
+		sourceID = commentID
+		if !sourceID.Valid && completedTask != nil {
+			sourceID = taskUUID
+		}
+		if !sourceID.Valid {
+			rows, err = markIssueUnreadRows(ctx, q, issueUUID, "completed", agentUUID, taskUUID, selected, targets, nil)
+			return err
+		}
+		return stageIssueCompletedUnread(ctx, q, db.IssueCompletedUnreadRetry{
+			IssueID: issueUUID, WorkspaceID: workspaceID, SourceID: sourceID,
+			CommentID: commentID, AgentID: agentUUID, TaskID: taskUUID,
+			Selected: selected, TargetUserIds: targets,
+		})
+	})
+	if err == nil && sourceID.Valid {
+		err = retryIssueCompletedUnread(ctx, pool, queries, bus, workspaceID, issueUUID, sourceID)
 	}
-
-	publishIssueUnread(ctx, pool, bus, queries, e.WorkspaceID, issueUUID, "completed", optionalUUID(agentID), agentID, taskUUID)
+	if err != nil {
+		slog.Error("issue unread: failed to mark completed run", "issue_id", util.UUIDToString(issueUUID), "error", err)
+		return
+	}
+	if capturedTaskID.Valid {
+		approveDirectedIssueCompletion(ctx, pool, queries, bus, workspaceID, issueUUID, capturedTaskID)
+	}
+	publishUnreadRows(bus, issueUUID, agentUUID, rows)
 }
 
 func markIssueUnreadForComment(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, workspaceID string, issueUUID pgtype.UUID, comment db.Comment) {
-	agentID := util.UUIDToString(comment.AuthorID)
-	publishIssueUnread(ctx, pool, bus, queries, workspaceID, issueUUID, "completed", comment.AuthorID, agentID, comment.SourceTaskID)
+	event := events.Event{WorkspaceID: workspaceID}
+	markIssueUnreadForCompletedRun(ctx, pool, bus, queries, event, issueUUID, nil, comment.SourceTaskID, &comment, false, nil)
+}
+
+type unreadRecipient struct {
+	workspaceID pgtype.UUID
+	userID      pgtype.UUID
+}
+
+func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UUID, outcome string, agentID, taskID pgtype.UUID, selected bool, targets, eligible []pgtype.UUID) ([]unreadRecipient, error) {
+	if selected {
+		rows, err := q.MarkIssueUnreadForSelectedSubscribers(ctx, db.MarkIssueUnreadForSelectedSubscribersParams{
+			IssueID: issueUUID, Outcome: outcome, AgentID: agentID, TaskID: taskID, TargetUserIds: targets,
+			EligibleUserIds: eligible,
+		})
+		recipients := make([]unreadRecipient, 0, len(rows))
+		for _, row := range rows {
+			recipients = append(recipients, unreadRecipient{row.WorkspaceID, row.UserID})
+		}
+		return recipients, err
+	}
+	rows, err := q.MarkIssueUnreadForSubscribers(ctx, db.MarkIssueUnreadForSubscribersParams{
+		IssueID: issueUUID, Outcome: outcome, AgentID: agentID, TaskID: taskID,
+		EligibleUserIds: eligible,
+	})
+	recipients := make([]unreadRecipient, 0, len(rows))
+	for _, row := range rows {
+		recipients = append(recipients, unreadRecipient{row.WorkspaceID, row.UserID})
+	}
+	return recipients, err
 }
 
 func publishIssueUnread(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, workspaceID string, issueUUID pgtype.UUID, outcome string, agentUUID pgtype.UUID, agentID string, taskUUID pgtype.UUID) {
@@ -88,35 +227,37 @@ func publishIssueUnread(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus
 	if err != nil {
 		return
 	}
-	issueID := util.UUIDToString(issueUUID)
-	var rows []db.MarkIssueUnreadForSubscribersRow
+	var rows []unreadRecipient
 	err = withIssueNotifyLock(ctx, pool, queries, workspaceUUID, issueUUID, func(q *db.Queries) error {
-		var err error
-		rows, err = q.MarkIssueUnreadForSubscribers(ctx, db.MarkIssueUnreadForSubscribersParams{
-			Outcome: outcome,
-			AgentID: agentUUID,
-			TaskID:  taskUUID,
-			IssueID: issueUUID,
-		})
+		rows, err = markIssueUnreadRows(ctx, q, issueUUID, outcome, agentUUID, taskUUID, false, nil, nil)
 		return err
 	})
 	if err != nil {
-		slog.Error("issue unread: failed to mark subscribers", "issue_id", issueID, "error", err)
+		slog.Error("issue unread: failed to mark subscribers", "issue_id", util.UUIDToString(issueUUID), "error", err)
 		return
 	}
 	for _, row := range rows {
-		workspaceID := util.UUIDToString(row.WorkspaceID)
-		bus.Publish(events.Event{
-			Type:        protocol.EventIssueUnreadChanged,
-			WorkspaceID: workspaceID,
-			ActorType:   "agent",
-			ActorID:     agentID,
-			Payload: map[string]any{
-				"workspace_id": workspaceID,
-				"recipient_id": util.UUIDToString(row.UserID),
-				"issue_id":     issueID,
-				"unread":       true,
-			},
-		})
+		emitIssueUnreadChanged(bus, util.UUIDToString(row.workspaceID), util.UUIDToString(row.userID), util.UUIDToString(issueUUID), agentID)
 	}
+}
+
+func publishUnreadRows(bus *events.Bus, issueID, agentID pgtype.UUID, rows []unreadRecipient) {
+	for _, row := range rows {
+		emitIssueUnreadChanged(bus, util.UUIDToString(row.workspaceID), util.UUIDToString(row.userID), util.UUIDToString(issueID), util.UUIDToString(agentID))
+	}
+}
+
+func emitIssueUnreadChanged(bus *events.Bus, workspaceID, recipientID, issueID, agentID string) {
+	bus.Publish(events.Event{
+		Type:        protocol.EventIssueUnreadChanged,
+		WorkspaceID: workspaceID,
+		ActorType:   "agent",
+		ActorID:     agentID,
+		Payload: map[string]any{
+			"workspace_id": workspaceID,
+			"recipient_id": recipientID,
+			"issue_id":     issueID,
+			"unread":       true,
+		},
+	})
 }

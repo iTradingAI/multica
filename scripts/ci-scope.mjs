@@ -13,15 +13,16 @@ export const filters = JSON.parse(
 
 export function decideScopes(event, filtered, branch = "") {
   const full = event === "schedule" || event === "workflow_dispatch" || branch.startsWith("sync/upstream-");
-  if (!full && event !== "push" && event !== "pull_request") {
+  const allScopes = full || event === "merge_group";
+  if (!allScopes && event !== "push" && event !== "pull_request") {
     throw new Error(`Unsupported CI event: ${event}`);
   }
   const outputs = { full: String(full) };
   for (const scope of Object.keys(filters)) {
-    if (!full && filtered[scope] !== "true" && filtered[scope] !== "false") {
+    if (!allScopes && filtered[scope] !== "true" && filtered[scope] !== "false") {
       throw new Error(`Missing or invalid path-filter result: ${scope}`);
     }
-    outputs[scope] = full ? "true" : filtered[scope];
+    outputs[scope] = allScopes ? "true" : filtered[scope];
   }
   // Product builds already install dependencies and run the shared checks.
   // Only allocate a separate runner when quality is the sole frontend work.
@@ -47,17 +48,17 @@ function tolerateNotRun(job, verdict) {
 // cancelled without executing a single step. Matrix legs are matched too; any
 // executed step, any other conclusion, or any doubt fails closed.
 export async function neverRanCancelled(job) {
-  const { GITHUB_API_URL = "https://api.github.com", GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_TOKEN } = process.env;
-  if (!GITHUB_REPOSITORY || !GITHUB_RUN_ID || !GITHUB_TOKEN) return false;
+  const { GITHUB_API_URL = "https://api.github.com", GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_TOKEN } = process.env;
+  if (!GITHUB_REPOSITORY || !GITHUB_RUN_ID || !/^\d+$/.test(GITHUB_RUN_ATTEMPT ?? "") || !GITHUB_TOKEN) return false;
   const response = await fetch(
-    `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100`,
+    `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100`,
     { headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: "application/vnd.github+json" } },
   );
   if (!response.ok) return false;
   const { jobs = [] } = await response.json();
   const legs = jobs.filter((candidate) => candidate.name === job || candidate.name.startsWith(`${job} (`));
   return legs.length > 0 && legs.every((leg) =>
-    leg.status === "completed" && leg.conclusion === "cancelled" && !(leg.steps?.length > 0));
+    leg.status === "completed" && leg.conclusion === "cancelled" && Array.isArray(leg.steps) && leg.steps.length === 0);
 }
 
 export async function checkGate(needs, jobScopes, verifyCancelled = neverRanCancelled) {

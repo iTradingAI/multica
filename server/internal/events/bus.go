@@ -21,6 +21,10 @@ type Event struct {
 	ActorID     string
 	Payload     any // JSON-serializable, same shape as current WS payloads
 
+	// CommentDeliveryCommitted keeps the local listener from delivering a
+	// synthesized result twice. It never travels in the client payload.
+	CommentDeliveryCommitted bool `json:"-"`
+
 	// Optional scope hints used by the realtime fanout layer to route the
 	// event to a more specific scope than `workspace:{WorkspaceID}`. When set
 	// these tell the listener which Redis stream / Hub room to publish on

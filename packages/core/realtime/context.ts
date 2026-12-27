@@ -19,6 +19,8 @@ export interface WSContextValue {
   send: (message: WSMessage) => boolean;
   subscribeStatus: (listener: () => void) => () => void;
   getStatus: () => WSStatus;
+  /** Force an immediate reconnect or liveness probe. */
+  reconnect?: () => void;
   /** See `WSClient.subscribeTask`. */
   subscribeTask: (taskId: string, onSubscribed: () => void) => () => void;
 }
