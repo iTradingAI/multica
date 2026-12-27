@@ -42,8 +42,13 @@ func withIssuePropertyParams(req *http.Request, issueID, propertyID string) *htt
 
 func createTestProperty(t *testing.T, body map[string]any) PropertyResponse {
 	t.Helper()
+	return createTestPropertyInWorkspace(t, testWorkspaceID, body)
+}
+
+func createTestPropertyInWorkspace(t *testing.T, workspaceID string, body map[string]any) PropertyResponse {
+	t.Helper()
 	w := httptest.NewRecorder()
-	req := newRequest("POST", "/api/properties", body)
+	req := testutil.WithHeaders(newRequest("POST", "/api/properties", body), "X-Workspace-ID", workspaceID)
 	testHandler.CreateProperty(w, req)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("CreateProperty: expected 201, got %d: %s", w.Code, w.Body.String())
@@ -83,8 +88,14 @@ func createPropertyTestIssue(t *testing.T, title string) string {
 
 func setIssuePropertyRaw(t *testing.T, issueID, propertyID string, value any) *httptest.ResponseRecorder {
 	t.Helper()
+	return setIssuePropertyInWorkspace(t, testWorkspaceID, issueID, propertyID, value)
+}
+
+func setIssuePropertyInWorkspace(t *testing.T, workspaceID, issueID, propertyID string, value any) *httptest.ResponseRecorder {
+	t.Helper()
 	w := httptest.NewRecorder()
 	req := newRequest("PUT", "/api/issues/"+issueID+"/properties/"+propertyID, map[string]any{"value": value})
+	req.Header.Set("X-Workspace-ID", workspaceID)
 	req = withIssuePropertyParams(req, issueID, propertyID)
 	testHandler.SetIssueProperty(w, req)
 	return w
@@ -1028,11 +1039,41 @@ func TestPropertyOptionRemovalGuard(t *testing.T) {
 
 // TestListIssuesPropertyFilterAndSort covers the server-side list support:
 // containment filtering (select / multi_select / checkbox) beyond the first
-// page window, and typed property sort expressions with missing-last
-// semantics. The shared workspace fixture may hold foreign issues, so
-// assertions check relative order / membership rather than exact lists.
+// page window, and typed property sort expressions with missing-last semantics.
 func TestListIssuesPropertyFilterAndSort(t *testing.T) {
-	sel := createTestProperty(t, map[string]any{
+	testListIssuesPropertyFilterAndSort(t)
+}
+
+func TestListIssuesPropertyFilterAndSortWithSharedWorkspaceIssues(t *testing.T) {
+	// These issues match the unset branch of the checkbox filter and sort
+	// before its set target. Together with the helper's padding they fill the
+	// first 100 results if the fixtures share a workspace.
+	for range 50 {
+		dbfx.Issue(t, "Unrelated issue", testutil.Cols{"position": 100})
+	}
+	testListIssuesPropertyFilterAndSort(t)
+}
+
+func testListIssuesPropertyFilterAndSort(t *testing.T) {
+	t.Helper()
+	// Unset values match issues that other tests leave in the shared workspace.
+	// Keep the position and page size assertions scoped to these fixtures.
+	workspaceID := dbfx.Workspace(t, "Property filter and sort", "property-list-"+uuid.NewString())
+	dbfx.Member(t, workspaceID, testUserID, "owner")
+	fixture := testutil.New(testPool, workspaceID, testUserID)
+	createProperty := func(body map[string]any) PropertyResponse {
+		t.Helper()
+		return createTestPropertyInWorkspace(t, workspaceID, body)
+	}
+	setProperty := func(issueID, propertyID string, value any) *httptest.ResponseRecorder {
+		t.Helper()
+		return setIssuePropertyInWorkspace(t, workspaceID, issueID, propertyID, value)
+	}
+	listRequest := func(query string) *http.Request {
+		return testutil.WithHeaders(newRequest("GET", "/api/issues"+query, nil), "X-Workspace-ID", workspaceID)
+	}
+
+	sel := createProperty(map[string]any{
 		"name": "FS" + uuid.NewString()[:8], "type": "select",
 		"config": map[string]any{"options": []map[string]any{
 			{"name": "Hit", "color": "#ef4444"},
@@ -1040,7 +1081,7 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 		}},
 	})
 	hitID := sel.Config.Options[0].ID
-	multi := createTestProperty(t, map[string]any{
+	multi := createProperty(map[string]any{
 		"name": "FM" + uuid.NewString()[:8], "type": "multi_select",
 		"config": map[string]any{"options": []map[string]any{
 			{"name": "A", "color": "#3b82f6"},
@@ -1048,48 +1089,40 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 		}},
 	})
 	multiB := multi.Config.Options[1].ID
-	box := createTestProperty(t, map[string]any{"name": "FB" + uuid.NewString()[:8], "type": "checkbox"})
-	num := createTestProperty(t, map[string]any{"name": "FN" + uuid.NewString()[:8], "type": "number"})
+	box := createProperty(map[string]any{"name": "FB" + uuid.NewString()[:8], "type": "checkbox"})
+	num := createProperty(map[string]any{"name": "FN" + uuid.NewString()[:8], "type": "number"})
 
 	// 54 padding issues at explicit ascending positions, then the matching
 	// issue at the highest position — genuinely beyond the 50-row first page
 	// (review round 3: without explicit positions everything ties at 0 and
 	// the created_at DESC tie-breaker put the target on page one).
-	setPosition := func(issueID string, position float64) {
-		t.Helper()
-		if _, err := testPool.Exec(context.Background(),
-			`UPDATE issue SET position = $1 WHERE id = $2`, position, issueID); err != nil {
-			t.Fatalf("set position: %v", err)
-		}
-	}
 	for i := 0; i < 54; i++ {
-		setPosition(createPropertyTestIssue(t, fmt.Sprintf("filter pad %02d", i)), float64(i))
+		fixture.Issue(t, fmt.Sprintf("filter pad %02d", i), testutil.Cols{"position": i})
 	}
-	target := createPropertyTestIssue(t, "filter target beyond page one")
-	setPosition(target, 1000)
-	if w := setIssuePropertyRaw(t, target, sel.ID, hitID); w.Code != http.StatusOK {
+	target := fixture.Issue(t, "filter target beyond page one", testutil.Cols{"position": 1000})
+	if w := setProperty(target, sel.ID, hitID); w.Code != http.StatusOK {
 		t.Fatalf("seed select: %d %s", w.Code, w.Body.String())
 	}
-	if w := setIssuePropertyRaw(t, target, multi.ID, []string{multiB}); w.Code != http.StatusOK {
+	if w := setProperty(target, multi.ID, []string{multiB}); w.Code != http.StatusOK {
 		t.Fatalf("seed multi: %d %s", w.Code, w.Body.String())
 	}
-	if w := setIssuePropertyRaw(t, target, box.ID, true); w.Code != http.StatusOK {
+	if w := setProperty(target, box.ID, true); w.Code != http.StatusOK {
 		t.Fatalf("seed checkbox: %d %s", w.Code, w.Body.String())
 	}
 
-	numLow := createPropertyTestIssue(t, "sort low")
-	numHigh := createPropertyTestIssue(t, "sort high")
-	if w := setIssuePropertyRaw(t, numLow, num.ID, 1); w.Code != http.StatusOK {
+	numLow := fixture.Issue(t, "sort low")
+	numHigh := fixture.Issue(t, "sort high")
+	if w := setProperty(numLow, num.ID, 1); w.Code != http.StatusOK {
 		t.Fatalf("seed low: %d %s", w.Code, w.Body.String())
 	}
-	if w := setIssuePropertyRaw(t, numHigh, num.ID, 9.5); w.Code != http.StatusOK {
+	if w := setProperty(numHigh, num.ID, 9.5); w.Code != http.StatusOK {
 		t.Fatalf("seed high: %d %s", w.Code, w.Body.String())
 	}
 
 	listIssues := func(query string) []IssueResponse {
 		t.Helper()
 		w := httptest.NewRecorder()
-		testHandler.ListIssues(w, newRequest("GET", "/api/issues"+query, nil))
+		testHandler.ListIssues(w, listRequest(query))
 		if w.Code != http.StatusOK {
 			t.Fatalf("ListIssues%s: expected 200, got %d: %s", query, w.Code, w.Body.String())
 		}
@@ -1159,7 +1192,7 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 	}
 
 	// Property sort: asc = low before high, valueless after both (missing last).
-	sorted := listIssues("?limit=200&sort=property:" + num.ID + "&direction=asc")
+	sorted := listIssues("?limit=100&sort=property:" + num.ID + "&direction=asc")
 	pos := ids(sorted)
 	lowIdx, lowOK := pos[numLow]
 	highIdx, highOK := pos[numHigh]
@@ -1170,7 +1203,7 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 	if !(lowIdx < highIdx && highIdx < padIdx) {
 		t.Fatalf("asc property sort order wrong: low=%d high=%d valueless=%d", lowIdx, highIdx, padIdx)
 	}
-	sorted = listIssues("?limit=200&sort=property:" + num.ID + "&direction=desc")
+	sorted = listIssues("?limit=100&sort=property:" + num.ID + "&direction=desc")
 	pos = ids(sorted)
 	if !(pos[numHigh] < pos[numLow] && pos[numLow] < pos[target]) {
 		t.Fatalf("desc property sort order wrong: high=%d low=%d valueless=%d", pos[numHigh], pos[numLow], pos[target])
@@ -1178,7 +1211,7 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 
 	// Malformed property sort id → 400; unknown definition → 200 position order.
 	w := httptest.NewRecorder()
-	testHandler.ListIssues(w, newRequest("GET", "/api/issues?sort=property:nope", nil))
+	testHandler.ListIssues(w, listRequest("?sort=property:nope"))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("malformed property sort: expected 400, got %d", w.Code)
 	}
@@ -1187,12 +1220,11 @@ func TestListIssuesPropertyFilterAndSort(t *testing.T) {
 	}
 
 	// "No value" filter (the "__none__" sentinel): issues without the property
-	// match, the one explicitly set to `true` does not. limit=200 so the ~55
-	// matching issues (54 pad + numLow/numHigh, all without the checkbox) fit
-	// on one page — the 50-row default would hide numLow behind windowing.
+	// match, the one explicitly set to `true` does not. The 100-row limit fits
+	// the 54 padding issues and both unset number-sort fixtures on one page.
 	noValueQuery := func(values ...string) string {
 		buf, _ := json.Marshal(map[string][]string{box.ID: values})
-		return "?limit=200&properties=" + url.QueryEscape(string(buf))
+		return "?limit=100&properties=" + url.QueryEscape(string(buf))
 	}
 	noneGot := ids(listIssues(noValueQuery("__none__")))
 	if _, present := noneGot[target]; present {
