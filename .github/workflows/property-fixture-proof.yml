@@ -1,0 +1,106 @@
+name: Property fixture proof
+
+on:
+  push:
+    branches: [verify/r12-release-property-fixture]
+
+permissions:
+  contents: read
+
+jobs:
+  handler:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [baseline, regression-before, regression-after]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: multica
+          POSTGRES_USER: multica
+          POSTGRES_PASSWORD: multica
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U multica -d multica"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://multica:multica@localhost:5432/multica?sslmode=disable
+      REDIS_TEST_URL: redis://localhost:6379/1
+      GOFLAGS: -count=1 -v
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          path: proof
+          persist-credentials: false
+      - uses: actions/checkout@v6.1.0
+        with:
+          ref: ${{ matrix.case == 'regression-after' && 'f1c8d7b7f33c5318ff99a644a99252949f29ed9f' || 'ebebb51b75133012a4dfad6556724773f007f0d8' }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@v5.6.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Initialize isolated databases
+        working-directory: source/server
+        run: |
+          go version
+          git rev-parse HEAD HEAD^{tree}
+          go run ./cmd/migrate up
+          if [[ "${{ matrix.case }}" == baseline ]]; then
+            PGPASSWORD=multica createdb -h localhost -U multica -T multica property_single
+          fi
+      - name: Run original test by itself
+        if: matrix.case == 'baseline'
+        working-directory: source/server
+        env:
+          DATABASE_URL: postgres://multica:multica@localhost:5432/property_single?sslmode=disable
+        run: |
+          bash ../scripts/go-test-with-agent-cli-guard.sh -- go test -race -run '^TestListIssuesPropertyFilterAndSort$' ./internal/handler
+      - name: Add the regression before the fix
+        if: matrix.case == 'regression-before'
+        working-directory: source
+        run: git apply --unidiff-zero ../proof/.github/workflows/property-fixture-proof.patch
+      - name: Run the entire handler package
+        working-directory: source
+        env:
+          PROOF_CASE: ${{ matrix.case }}
+        run: |
+          set -euo pipefail
+          status=0
+          git hash-object server/internal/handler/property_test.go
+          bash scripts/test-go.sh --race --only handler > "$RUNNER_TEMP/handler.log" 2>&1 || status=$?
+          grep -E '^--- (PASS|FAIL): TestListIssuesPropertyFilterAndSort|^--- FAIL:|^ok[[:space:]]|^FAIL([[:space:]]|$)|OR (first page|target on|total matching|no-value filter missed)' "$RUNNER_TEMP/handler.log" || true
+          echo "Whole handler exit=$status"
+          case "$PROOF_CASE" in
+            baseline)
+              test "$status" -eq 1
+              grep -q '^--- FAIL: TestListIssuesPropertyFilterAndSort (' "$RUNNER_TEMP/handler.log"
+              grep -q 'OR no-value filter missed the set issue' "$RUNNER_TEMP/handler.log"
+              ;;
+            regression-before)
+              test "$status" -eq 1
+              grep -q '^--- FAIL: TestListIssuesPropertyFilterAndSortWithSharedWorkspaceIssues (' "$RUNNER_TEMP/handler.log"
+              grep -q 'OR target on a later page:' "$RUNNER_TEMP/handler.log"
+              ;;
+            regression-after)
+              test "$status" -eq 0
+              grep -q '^--- PASS: TestListIssuesPropertyFilterAndSortWithSharedWorkspaceIssues (' "$RUNNER_TEMP/handler.log"
+              ;;
+          esac
+      - name: Run focused property tests with the fix
+        if: matrix.case == 'regression-after'
+        working-directory: source/server
+        run: |
+          bash ../scripts/go-test-with-agent-cli-guard.sh -- go test -race -run 'Test(ListIssues.*Property|PropertyDefinition|SetIssueProperty)' ./internal/handler

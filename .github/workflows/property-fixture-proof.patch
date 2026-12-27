@@ -1,0 +1,31 @@
+--- a/server/internal/handler/property_test.go
++++ b/server/internal/handler/property_test.go
+@@ -1034,0 +1035,14 @@
++	testListIssuesPropertyFilterAndSort(t)
++}
++
++func TestListIssuesPropertyFilterAndSortWithSharedWorkspaceIssues(t *testing.T) {
++	// These issues match the unset branch of the checkbox filter and sort
++	// before its set target. Together with the helper's padding they fill the
++	// first 100 results if the fixtures share a workspace.
++	for range 50 {
++		dbfx.Issue(t, "Unrelated issue", testutil.Cols{"position": 100})
++	}
++	testListIssuesPropertyFilterAndSort(t)
++}
++
++func testListIssuesPropertyFilterAndSort(t *testing.T) {
+@@ -1207,0 +1222,13 @@
++		t.Logf("OR first page rows=%d", len(both))
++		for offset := 100; ; offset += 100 {
++			page := listIssues(noValueQuery("true", "__none__") + fmt.Sprintf("&offset=%d", offset))
++			for index, issue := range page {
++				if issue.ID == target {
++					t.Logf("OR target on a later page: offset=%d index=%d rank=%d", offset, index, offset+index+1)
++				}
++			}
++			if len(page) < 100 {
++				t.Logf("OR total matching rows=%d", offset+len(page))
++				break
++			}
++		}
