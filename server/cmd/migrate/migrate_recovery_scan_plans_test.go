@@ -54,7 +54,7 @@ func TestStorageCleanupPreviewExpiryIndexMigrationAndPlan(t *testing.T) {
 			t.Fatalf("migrate %s %v: %v", direction, versions, err)
 		}
 	}
-	run("up", "964_storage_cleanup_preview", version)
+	run("up", "984_storage_cleanup_preview", version)
 	assertIndexValidity(t, pool, schema, index, true)
 
 	// Previews 1 to 25 expired, the lowest number longest ago; the rest are
