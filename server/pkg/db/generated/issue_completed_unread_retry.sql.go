@@ -87,11 +87,35 @@ func (q *Queries) GetIssueCompletedUnreadRetry(ctx context.Context, arg GetIssue
 	return i, err
 }
 
+const hasPendingReportForCompletedUnread = `-- name: HasPendingReportForCompletedUnread :one
+SELECT EXISTS (
+    SELECT 1 FROM issue_pending_report
+    WHERE issue_id = $1 AND workspace_id = $2 AND comment_id = $3
+)::boolean
+`
+
+type HasPendingReportForCompletedUnreadParams struct {
+	IssueID     pgtype.UUID `json:"issue_id"`
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	CommentID   pgtype.UUID `json:"comment_id"`
+}
+
+func (q *Queries) HasPendingReportForCompletedUnread(ctx context.Context, arg HasPendingReportForCompletedUnreadParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPendingReportForCompletedUnread, arg.IssueID, arg.WorkspaceID, arg.CommentID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listDueIssueCompletedUnreadRetries = `-- name: ListDueIssueCompletedUnreadRetries :many
-SELECT issue_id, source_id, workspace_id
-FROM issue_completed_unread_retry
-WHERE next_attempt_at <= now()
-ORDER BY next_attempt_at, issue_id, source_id
+SELECT r.issue_id, r.source_id, r.workspace_id
+FROM issue_completed_unread_retry r
+WHERE r.next_attempt_at <= now()
+  AND NOT EXISTS (
+      SELECT 1 FROM issue_pending_report p
+      WHERE p.issue_id = r.issue_id AND p.workspace_id = r.workspace_id AND p.comment_id = r.comment_id
+  )
+ORDER BY r.next_attempt_at, r.issue_id, r.source_id
 LIMIT $1
 `
 

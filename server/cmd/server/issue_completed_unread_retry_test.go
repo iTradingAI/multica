@@ -72,7 +72,9 @@ func TestTurnSettlement_CompletedUnreadRecovery(t *testing.T) {
 				commentID = fx.f.Comment(t, issueID, body, testutil.Cols{
 					"author_type": "agent", "author_id": fx.workerA, "source_task_id": taskID,
 				})
-				publishAgentCommentEvent(bus, issueID, commentID, fx.workerA, body, "comment", &taskID)
+				if tc.directed {
+					publishAgentCommentEvent(bus, issueID, commentID, fx.workerA, body, "comment", &taskID)
+				}
 			}
 
 			failureTable := "issue_unread"

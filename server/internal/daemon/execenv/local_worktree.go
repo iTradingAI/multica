@@ -882,7 +882,6 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 		detached, removeErr = w.detachDir(logger)
 		lease.mark("detach_worktree")
 		if removeErr != nil {
-			outcome.PreservedPath = w.Path
 			return outcome, &WorktreeCleanupError{Branch: w.Branch, Path: w.Path, Err: removeErr}
 		}
 	} else {

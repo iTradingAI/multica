@@ -32,11 +32,21 @@ ON CONFLICT (issue_id, source_id) DO NOTHING;
 SELECT * FROM issue_completed_unread_retry
 WHERE issue_id = @issue_id AND source_id = @source_id;
 
+-- name: HasPendingReportForCompletedUnread :one
+SELECT EXISTS (
+    SELECT 1 FROM issue_pending_report
+    WHERE issue_id = @issue_id AND workspace_id = @workspace_id AND comment_id = @comment_id
+)::boolean;
+
 -- name: ListDueIssueCompletedUnreadRetries :many
-SELECT issue_id, source_id, workspace_id
-FROM issue_completed_unread_retry
-WHERE next_attempt_at <= now()
-ORDER BY next_attempt_at, issue_id, source_id
+SELECT r.issue_id, r.source_id, r.workspace_id
+FROM issue_completed_unread_retry r
+WHERE r.next_attempt_at <= now()
+  AND NOT EXISTS (
+      SELECT 1 FROM issue_pending_report p
+      WHERE p.issue_id = r.issue_id AND p.workspace_id = r.workspace_id AND p.comment_id = r.comment_id
+  )
+ORDER BY r.next_attempt_at, r.issue_id, r.source_id
 LIMIT @batch_size;
 
 -- name: DeleteIssueCompletedUnreadRetry :exec

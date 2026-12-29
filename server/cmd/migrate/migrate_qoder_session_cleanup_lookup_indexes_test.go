@@ -64,8 +64,8 @@ func TestQoderSessionCleanupLookupIndexesMigrationAndPlans(t *testing.T) {
 	}
 
 	versions := []string{
-		"989_qoder_session_cleanup_workspace_idx",
-		"990_agent_task_queue_active_session_idx",
+		"1009_qoder_session_cleanup_workspace_idx",
+		"1010_agent_task_queue_active_session_idx",
 	}
 	const workspaceIndex = "idx_qoder_session_cleanup_workspace"
 	const sessionIndex = "idx_agent_task_queue_active_session"

@@ -48,6 +48,16 @@ func retryIssueCompletedUnread(ctx context.Context, pool *pgxpool.Pool, queries 
 		if work.NextAttemptAt.InfinityModifier == pgtype.Infinity {
 			return nil
 		}
+		if work.CommentID.Valid {
+			pending, err := q.HasPendingReportForCompletedUnread(ctx, db.HasPendingReportForCompletedUnreadParams{
+				IssueID: work.IssueID, WorkspaceID: work.WorkspaceID, CommentID: work.CommentID,
+			})
+			if err != nil || pending {
+				// Leave the verified audience available while request settlement
+				// still has to commit or retry its Inbox delivery.
+				return err
+			}
+		}
 		agentID = work.AgentID
 		rows, err = applyIssueCompletedUnreadRetry(ctx, q, work)
 		return err

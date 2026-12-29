@@ -41,7 +41,7 @@ func TestStorageCleanupPreviewExpiryIndexMigrationAndPlan(t *testing.T) {
 	schema := createScratchSchema(t, ctx, adminPool, "migrate_storage_preview_expiry_")
 	pool := openTestPoolWithSearchPath(t, schema)
 
-	const version, index = "992_storage_cleanup_preview_created_at_idx", "idx_storage_cleanup_preview_created_at"
+	const version, index = "1012_storage_cleanup_preview_created_at_idx", "idx_storage_cleanup_preview_created_at"
 	run := func(direction string, versions ...string) {
 		t.Helper()
 		if err := runMigrations(ctx, pool, runOptions{

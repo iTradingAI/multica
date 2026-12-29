@@ -259,6 +259,17 @@ func TestRequestReports_LegacyAndRequestDeliverOnce(t *testing.T) {
 			if tc.drop {
 				fx.end(t, run, "cancelled")
 				publishTaskCancelledEvent(fx.bus, fx.issueID, fx.workerA, run)
+			} else if tc.due && !tc.consumed {
+				restore := fx.failInbox(t, stillEligible)
+				fx.complete(t, fx.workerA, run)
+				if got := pendingReports(t, fx.issueID); !slices.Equal(got, []string{comment}) {
+					t.Fatalf("pending after failed overlap settlement = %v, want %s", got, comment)
+				}
+				if added != 0 {
+					t.Fatalf("announced %d rows after failed overlap settlement", added)
+				}
+				fx.wantResults(t, "failed overlap settlement", stillEligible)
+				restore()
 			} else {
 				fx.complete(t, fx.workerA, run)
 			}

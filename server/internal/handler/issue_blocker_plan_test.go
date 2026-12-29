@@ -255,7 +255,7 @@ func TestEffectiveIssueBlockerSkipsSiblingsWithoutStage(t *testing.T) {
 	}
 	ctx := t.Context()
 	_, conn := blockerPlanFixture(t)
-	down, err := os.ReadFile("../../migrations/1058_issue_blocker_skip_unstaged.down.sql")
+	down, err := os.ReadFile("../../migrations/1078_issue_blocker_skip_unstaged.down.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

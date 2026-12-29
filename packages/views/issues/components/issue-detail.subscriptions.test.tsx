@@ -206,7 +206,7 @@ describe("IssueDetail (sub-issues, subscriptions and timeline filters)", () => {
         resolveChildren = resolve;
       }));
       const { container } = renderIssueDetail();
-      await screen.findByText("Implement authentication");
+      await screen.findByRole("button", { name: "Implement authentication" });
       const sidebar = () => container.querySelector('[data-issue-sidebar-section="sub_issues"]');
       expect(within(sidebar() as HTMLElement).getByRole("status")).toHaveTextContent("Loading");
       expect(sidebar()?.querySelector("a")).toBeNull();
@@ -813,7 +813,9 @@ describe("IssueDetail (sub-issues, subscriptions and timeline filters)", () => {
 
       const { container } = renderIssueDetail();
       const buttons = await screen.findAllByRole("button", { name: "View issue tree" });
-      expect(buttons).toHaveLength(2);
+      expect(buttons).toHaveLength(3);
+      const parentSection = container.querySelector<HTMLElement>('[data-issue-sidebar-section="parent"]')!;
+      expect(within(parentSection).getByRole("button", { name: "View issue tree" })).toBeInTheDocument();
 
       const parentLine = screen.getByText("Sub-issue of").closest("a")!.parentElement!;
       const parentTreeBtn = within(parentLine).getByRole("button", { name: "View issue tree" });
@@ -870,14 +872,17 @@ describe("IssueDetail (sub-issues, subscriptions and timeline filters)", () => {
       expect(mockApiObj.getIssueTree).toHaveBeenCalledWith("issue-1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     });
 
-    it("names the parent once, under the title, with the only task tree button when there are no sub-issues", async () => {
+    it("keeps the parent link and task tree under the title and in the sidebar when there are no sub-issues", async () => {
       mockIssueWithParent();
 
       const { container } = renderIssueDetail();
-      expect(await screen.findAllByText("Parent Issue")).toHaveLength(1);
-      const buttons = await screen.findAllByRole("button", { name: "View issue tree" });
-      expect(buttons).toHaveLength(1);
-      expect(buttons[0]!.parentElement).toContainElement(screen.getByText("Sub-issue of"));
+      const parentLine = (await screen.findByText("Sub-issue of")).closest("a")!.parentElement!;
+      const parentSection = container.querySelector<HTMLElement>('[data-issue-sidebar-section="parent"]')!;
+      for (const surface of [parentLine, parentSection]) {
+        expect(within(surface).getByRole("link", { name: /Parent Issue/ })).toBeInTheDocument();
+        expect(within(surface).getByRole("button", { name: "View issue tree" })).toBeInTheDocument();
+      }
+      expect(screen.getAllByRole("button", { name: "View issue tree" })).toHaveLength(2);
       expect(container.querySelector('[class~="group/sub-issues"]')).toBeNull();
     });
 
@@ -1039,7 +1044,10 @@ describe("IssueDetail (sub-issues, subscriptions and timeline filters)", () => {
       const placeholder = await screen.findByTestId("sub-issues-placeholder");
       expect(placeholder.lastElementChild!.lastElementChild).toHaveStyle({ height: "36px" });
       await act(async () => resolve({ issues: [child] }));
-      expect(await screen.findByText("Late child")).toBeInTheDocument();
+      await waitFor(() => {
+        const inlineSection = document.querySelector<HTMLElement>('[class~="group/sub-issues"]')!;
+        expect(within(inlineSection).getByText("Late child")).toBeInTheDocument();
+      });
       expect(screen.queryByTestId("sub-issues-placeholder")).toBeNull();
     });
 
