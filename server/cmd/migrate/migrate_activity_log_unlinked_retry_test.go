@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestRunMigrationsRetriesUnlinkedActivityIndex(t *testing.T) {
@@ -35,14 +32,6 @@ func TestRunMigrationsRetriesUnlinkedActivityIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	config := pool.Config()
-	config.ConnConfig.RuntimeParams["statement_timeout"] = "2s"
-	timed, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer timed.Close()
-
 	const version = "983_activity_log_unlinked_workspace_index"
 	const index = "idx_activity_log_unlinked_workspace"
 	if preMigrationHooks[version] == nil {
@@ -64,13 +53,6 @@ func TestRunMigrationsRetriesUnlinkedActivityIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expectTimeout := func(err error) {
-		t.Helper()
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "57014" {
-			t.Fatalf("wanted a PostgreSQL statement timeout, got %v", err)
-		}
-	}
 	ledgerCount := func(want int) {
 		t.Helper()
 		var got int
@@ -79,7 +61,7 @@ func TestRunMigrationsRetriesUnlinkedActivityIndex(t *testing.T) {
 		}
 	}
 
-	expectTimeout(runMigrations(ctx, timed, opts))
+	cancelBlockedConcurrentMigration(t, pool, schema, opts)
 	assertIndexValidity(t, pool, schema, index, false)
 	ledgerCount(0)
 	t.Log("interrupted 983 up left an invalid index and no ledger entry")
@@ -107,7 +89,7 @@ func TestRunMigrationsRetriesUnlinkedActivityIndex(t *testing.T) {
 	if _, err := blockingTx.Exec(ctx, "LOCK TABLE activity_log IN SHARE MODE"); err != nil {
 		t.Fatal(err)
 	}
-	expectTimeout(runMigrations(ctx, timed, down))
+	cancelBlockedConcurrentMigration(t, pool, schema, down)
 	ledgerCount(1)
 	if err := blockingTx.Rollback(ctx); err != nil {
 		t.Fatal(err)
