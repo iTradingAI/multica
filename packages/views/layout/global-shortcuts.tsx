@@ -24,11 +24,12 @@ import {
 } from "@multica/core/shortcuts";
 import { useChatStore } from "@multica/core/chat";
 import { useSearchStore } from "@multica/core/command-bar";
-import { MULTICA_V1_FLAG } from "@multica/core/feature-flags";
 import { useModalStore } from "@multica/core/modals";
+import { useV1LayoutOverride } from "@multica/core/navigation";
 import { useCurrentWorkspace, useWorkspacePaths } from "@multica/core/paths";
 import { useIsGuest } from "@multica/core/permissions";
 import { isImeComposing } from "@multica/core/utils";
+import { useDropComposerFocusOnNavigation } from "../chat/components/use-chat-input-focus";
 import { canUseFloatingChatSurface } from "../chat/floating-chat-visibility";
 import { ShortcutKeycaps } from "../common/shortcut-keycaps";
 import { handleWorkspaceUndoKeyDown } from "../common/workspace-undo";
@@ -108,7 +109,8 @@ export function GlobalShortcuts() {
   const workspacePaths = useWorkspacePaths();
   const workspace = useCurrentWorkspace();
   const workspaceId = workspace?.id;
-  const v1Enabled = workspace?.feature_flags?.[MULTICA_V1_FLAG] === true || (shell?.v1Enabled ?? false);
+  const { v1LayoutEnabled } = useV1LayoutOverride(workspace);
+  const v1Enabled = shell ? shell.v1Enabled : v1LayoutEnabled;
   const guest = useIsGuest(workspaceId);
   const reduceMotion = useReducedMotion();
   const [pendingFirst, setPendingFirst] = useState<ShortcutChord | null>(null);
@@ -118,6 +120,10 @@ export function GlobalShortcuts() {
   // active sequence (`useWorkspacePaths()` returns a fresh object each render).
   const depsRef = useRef({ guest, navigation, tSettings, toggleNav, v1Enabled, workspaceId, workspacePaths });
   depsRef.current = { guest, navigation, tSettings, toggleNav, v1Enabled, workspaceId, workspacePaths };
+
+  // Here because every dashboard shell mounts this once, classic or 1.0, so
+  // it sees every navigation.
+  useDropComposerFocusOnNavigation();
 
   // Subscribe so changing a binding in Settings refreshes any rendered HUD.
   useShortcutStore((state) => state.overrides);
@@ -163,12 +169,7 @@ export function GlobalShortcuts() {
       }
       if (actionId === "toggleChat") {
         if (isV1) {
-          const activeId = useChatStore.getState().activeSessionId;
-          nav.push(
-            activeId
-              ? `${p.chat()}?session=${encodeURIComponent(activeId)}`
-              : `${p.chat()}?new=1`,
-          );
+          nav.push(p.chat());
           return;
         }
         useChatStore.getState().toggle();

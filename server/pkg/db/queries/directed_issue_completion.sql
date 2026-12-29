@@ -50,3 +50,8 @@ WHERE issue_id = @issue_id AND completion_task_id = @completion_task_id AND next
 UPDATE directed_issue_completion
 SET next_attempt_at = now() + interval '5 minutes'
 WHERE issue_id = @issue_id AND completion_task_id = @completion_task_id AND next_attempt_at <= now();
+
+-- name: ListDirectedCompletionsForComment :many
+SELECT * FROM directed_issue_completion
+WHERE workspace_id = @workspace_id AND issue_id = @issue_id AND comment_id = @comment_id
+ORDER BY completion_task_id;

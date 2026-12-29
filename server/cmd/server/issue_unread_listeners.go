@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -47,7 +48,7 @@ func registerIssueUnreadListeners(bus *events.Bus, queries *db.Queries, pool *pg
 				return
 			}
 		}
-		publishIssueUnread(ctx, pool, bus, queries, e.WorkspaceID, issueUUID, "failed", optionalUUID(agentID), agentID, taskUUID)
+		publishFailedIssueUnread(ctx, pool, bus, queries, e.WorkspaceID, issueUUID, "failed", optionalUUID(agentID), agentID, taskUUID)
 	})
 }
 
@@ -142,6 +143,10 @@ func markIssueUnreadForCompletedRun(
 			if comment.IssueID != issueUUID {
 				return nil
 			}
+			legacy, err := legacyCommentDelivery(ctx, q, comment)
+			if err != nil || legacy.known {
+				return err
+			}
 			agentUUID = comment.AuthorID
 			if comment.SourceTaskID.Valid {
 				taskUUID = comment.SourceTaskID
@@ -203,7 +208,7 @@ func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UU
 	if selected {
 		rows, err := q.MarkIssueUnreadForSelectedSubscribers(ctx, db.MarkIssueUnreadForSelectedSubscribersParams{
 			IssueID: issueUUID, Outcome: outcome, AgentID: agentID, TaskID: taskID, TargetUserIds: targets,
-			EligibleUserIds: eligible,
+			EligibleUserIds: eligible, IncludeLiveFollowers: eligible == nil,
 		})
 		recipients := make([]unreadRecipient, 0, len(rows))
 		for _, row := range rows {
@@ -222,7 +227,7 @@ func markIssueUnreadRows(ctx context.Context, q *db.Queries, issueUUID pgtype.UU
 	return recipients, err
 }
 
-func publishIssueUnread(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, workspaceID string, issueUUID pgtype.UUID, outcome string, agentUUID pgtype.UUID, agentID string, taskUUID pgtype.UUID) {
+func publishFailedIssueUnread(ctx context.Context, pool *pgxpool.Pool, bus *events.Bus, queries *db.Queries, workspaceID string, issueUUID pgtype.UUID, outcome string, agentUUID pgtype.UUID, agentID string, taskUUID pgtype.UUID) {
 	workspaceUUID, err := util.ParseUUID(workspaceID)
 	if err != nil {
 		return
@@ -247,7 +252,7 @@ func publishUnreadRows(bus *events.Bus, issueID, agentID pgtype.UUID, rows []unr
 	}
 }
 
-func emitIssueUnreadChanged(bus *events.Bus, workspaceID, recipientID, issueID, agentID string) {
+func emitIssueUnreadChanged(bus inbox.Publisher, workspaceID, recipientID, issueID, agentID string) {
 	bus.Publish(events.Event{
 		Type:        protocol.EventIssueUnreadChanged,
 		WorkspaceID: workspaceID,
@@ -260,4 +265,43 @@ func emitIssueUnreadChanged(bus *events.Bus, workspaceID, recipientID, issueID, 
 			"unread":       true,
 		},
 	})
+}
+
+func publishIssueUnread(ctx context.Context, pub inbox.Publisher, queries *db.Queries, issueUUID pgtype.UUID, issueID, outcome string, agentUUID pgtype.UUID, agentID string, taskUUID pgtype.UUID) {
+	rows, err := queries.MarkIssueUnreadForSubscribers(ctx, db.MarkIssueUnreadForSubscribersParams{
+		Outcome: outcome,
+		AgentID: agentUUID,
+		TaskID:  taskUUID,
+		IssueID: issueUUID,
+	})
+	if err != nil {
+		slog.Error("issue unread: failed to mark subscribers", "issue_id", issueID, "error", err)
+		return
+	}
+	for _, row := range rows {
+		emitIssueUnreadChanged(pub, util.UUIDToString(row.WorkspaceID), util.UUIDToString(row.UserID), issueID, agentID)
+	}
+}
+
+// publishIssueUnreadForSelected marks the issue unread for the named members and,
+// with includeLiveFollowers, for everyone who follows handoffs live.
+func publishIssueUnreadForSelected(ctx context.Context, pub inbox.Publisher, queries *db.Queries, issueUUID pgtype.UUID, issueID, outcome string, agentUUID pgtype.UUID, agentID string, taskUUID pgtype.UUID, targetIDs []pgtype.UUID, includeLiveFollowers bool) {
+	if targetIDs == nil {
+		targetIDs = []pgtype.UUID{}
+	}
+	rows, err := queries.MarkIssueUnreadForSelectedSubscribers(ctx, db.MarkIssueUnreadForSelectedSubscribersParams{
+		Outcome:              outcome,
+		AgentID:              agentUUID,
+		TaskID:               taskUUID,
+		IssueID:              issueUUID,
+		TargetUserIds:        targetIDs,
+		IncludeLiveFollowers: includeLiveFollowers,
+	})
+	if err != nil {
+		slog.Error("issue unread: failed to mark selected subscribers", "issue_id", issueID, "error", err)
+		return
+	}
+	for _, row := range rows {
+		emitIssueUnreadChanged(pub, util.UUIDToString(row.WorkspaceID), util.UUIDToString(row.UserID), issueID, agentID)
+	}
 }

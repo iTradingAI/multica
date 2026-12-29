@@ -90,6 +90,49 @@ func (q *Queries) GetDirectedIssueCompletion(ctx context.Context, arg GetDirecte
 	return i, err
 }
 
+const listDirectedCompletionsForComment = `-- name: ListDirectedCompletionsForComment :many
+SELECT issue_id, completion_task_id, workspace_id, comment_id, agent_id, task_id, target_user_ids, eligible_user_ids, approved, next_attempt_at FROM directed_issue_completion
+WHERE workspace_id = $1 AND issue_id = $2 AND comment_id = $3
+ORDER BY completion_task_id
+`
+
+type ListDirectedCompletionsForCommentParams struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	IssueID     pgtype.UUID `json:"issue_id"`
+	CommentID   pgtype.UUID `json:"comment_id"`
+}
+
+func (q *Queries) ListDirectedCompletionsForComment(ctx context.Context, arg ListDirectedCompletionsForCommentParams) ([]DirectedIssueCompletion, error) {
+	rows, err := q.db.Query(ctx, listDirectedCompletionsForComment, arg.WorkspaceID, arg.IssueID, arg.CommentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DirectedIssueCompletion{}
+	for rows.Next() {
+		var i DirectedIssueCompletion
+		if err := rows.Scan(
+			&i.IssueID,
+			&i.CompletionTaskID,
+			&i.WorkspaceID,
+			&i.CommentID,
+			&i.AgentID,
+			&i.TaskID,
+			&i.TargetUserIds,
+			&i.EligibleUserIds,
+			&i.Approved,
+			&i.NextAttemptAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDirectedFallbackMentionMembers = `-- name: ListDirectedFallbackMentionMembers :many
 SELECT m.user_id
 FROM member m

@@ -2,10 +2,8 @@ package service
 
 import (
 	"context"
-	"errors"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/dbreader"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -67,79 +65,4 @@ func IssueHasActiveWorkInTx(ctx context.Context, tx pgx.Tx, q *db.Queries, param
 		return work.DefinitelyActive, nil
 	}
 	return q.AnyAgentRuntimeOnline(ctx, work.PendingRuntimeIds)
-}
-
-// WithIssueNotifyLock serializes turn-settlement cursor mutations for one
-// issue behind a per-issue transaction-scoped advisory lock (MUL-10815).
-func WithIssueNotifyLock(ctx context.Context, starter dbreader.TxStarter, queries *db.Queries, issueID pgtype.UUID, fn func(q *db.Queries) error) error {
-	return WithIssueNotifyLockTx(ctx, starter, queries, issueID, func(_ pgx.Tx, q *db.Queries) error {
-		return fn(q)
-	})
-}
-
-// WithIssueNotifyLockTx is like WithIssueNotifyLock but passes the active
-// pgx.Tx (nil when starter is nil) to fn so callers can run transaction-scoped
-// checks (such as IssueHasActiveWorkInTx) under the per-issue advisory lock.
-func WithIssueNotifyLockTx(ctx context.Context, starter dbreader.TxStarter, queries *db.Queries, issueID pgtype.UUID, fn func(tx pgx.Tx, q *db.Queries) error) error {
-	if starter == nil {
-		return fn(nil, queries)
-	}
-	tx, err := starter.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	qtx := queries.WithTx(tx)
-	if err := qtx.LockIssueNotifyCursor(ctx, issueID); err != nil {
-		return err
-	}
-	if err := fn(tx, qtx); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-// ClearPendingIssueNotifyIfIdle clears the pending turn-settlement cursor when
-// an issue has no remaining active work (e.g. after delegated recovery
-// exhaustion, MUL-11687). It re-verifies active work and compare-and-swaps on
-// pending_comment_id under WithIssueNotifyLockTx so a concurrently started run
-// or newer comment is never cleared.
-func ClearPendingIssueNotifyIfIdle(ctx context.Context, starter dbreader.TxStarter, queries *db.Queries, issueID, excludeTaskID pgtype.UUID) error {
-	if queries == nil || !issueID.Valid {
-		return nil
-	}
-	cursor, err := queries.GetIssueNotifyCursor(ctx, issueID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	if !cursor.PendingCommentID.Valid && !cursor.PendingSince.Valid {
-		return nil
-	}
-	prevPendingCommentID := cursor.PendingCommentID
-	return WithIssueNotifyLockTx(ctx, starter, queries, issueID, func(tx pgx.Tx, q *db.Queries) error {
-		cur, err := q.GetIssueNotifyCursor(ctx, issueID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-		if cur.PendingCommentID != prevPendingCommentID {
-			return nil
-		}
-		if !cur.PendingCommentID.Valid && !cur.PendingSince.Valid {
-			return nil
-		}
-		active, err := IssueHasActiveWorkInTx(ctx, tx, q, db.IssueHasActiveWorkParams{
-			IssueID:       issueID,
-			ExcludeTaskID: excludeTaskID,
-		})
-		if err != nil || active {
-			return err
-		}
-		return q.ClearPendingIssueNotify(ctx, issueID)
-	})
 }

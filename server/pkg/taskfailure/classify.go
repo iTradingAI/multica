@@ -1,6 +1,7 @@
 package taskfailure
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -72,6 +73,24 @@ var providerContentFilterRe = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:finish_reas
 // new and old daemons land on the same reason.
 func isProviderContentFilter(lower string) bool {
 	return providerContentFilterRe.MatchString(lower)
+}
+
+// Trae wraps both access denials and unrelated provider failures in the same
+// prompt error. Require an explicit denial in the RPC data's message.
+func isTraePromptResourceDenied(message string) bool {
+	const prefix = "traecli session/prompt failed: session/prompt: internal error (code=-32603, data="
+	if len(message) < len(prefix) || !strings.EqualFold(message[:len(prefix)], prefix) {
+		return false
+	}
+	data, ok := strings.CutSuffix(message[len(prefix):], ")")
+	if !ok {
+		return false
+	}
+	var payload struct {
+		Message string `json:"message"`
+	}
+	return json.Unmarshal([]byte(data), &payload) == nil &&
+		strings.Contains(strings.ToLower(payload.Message), "do not have permission to access this resource")
 }
 
 // quotaRejection403Witnesses name an exhausted quota or balance outright. Some
@@ -242,6 +261,9 @@ func Classify(rawError string) Reason {
 		// callers should never hand us empty input — if they do, the
 		// safest landing is the catchall.
 		return ReasonAgentUnknown
+	}
+	if isTraePromptResourceDenied(trimmed) {
+		return ReasonAgentProviderAuthOrAccess
 	}
 	lower := strings.ToLower(trimmed)
 	if reason := classifyTraePromptStreamFailure(lower); reason != "" {
@@ -453,6 +475,10 @@ func classifyAgentErrorText(lower string) Reason {
 		// error. Sitting in rule 7 keeps auth / quota / capacity and 5xx
 		// evidence ahead of it.
 		strings.HasPrefix(lower, AntigravityTransientFailurePrefix),
+		// The Codex adapter's tag for a routing timeout in a turn that started
+		// no tool. The bare Codex sentence stays unknown: without the tag
+		// nothing shows that replaying the turn is safe.
+		strings.HasPrefix(lower, CodexRoutingFailurePrefix),
 		containsAny(lower,
 			"stream disconnected",
 			opencodeStreamEndedPrefix,
@@ -565,10 +591,27 @@ func classifyAgentErrorText(lower string) Reason {
 		"initialize failed",
 	):
 		return ReasonAgentProcessFailure
+
+	// 14. ZCode account sign-in. Last on purpose: the hint only says that
+	//     ZCode's credential request was rejected earlier in the run, so any
+	//     rule above that recognizes the failure itself knows more.
+	case strings.Contains(lower, zcodeAccountSignInHintLower):
+		return ReasonAgentMissingConfig
 	}
 
 	return ReasonAgentUnknown
 }
+
+// ZcodeAccountSignInHint is the sentence the ZCode adapter (pkg/agent/zcode.go)
+// adds to a failure after it rejected ZCode's request to decrypt the stored
+// account credentials. Classify reads it back as missing_config, the reason
+// whose error text clients show without a hover. It is stored in the task's
+// error, so keep it clear of the phrases the other rules and the resume guards
+// match.
+const ZcodeAccountSignInHint = "Models from a ZCode account sign-in can't run in Multica. " +
+	"Use a model from an API-key connection instead: https://multica.ai/docs/providers#zcode"
+
+var zcodeAccountSignInHintLower = strings.ToLower(ZcodeAccountSignInHint)
 
 // providerUnconfiguredPhrase is the runtime's wording for "I resolved no LLM
 // provider at all" — structurally a configuration gap, not a rejected
@@ -732,14 +775,17 @@ var legacyOpenclawCLITimeoutReasons = map[string]bool{
 	"agent_error":                      true,
 }
 
-// legacyEnvironmentPrepareWitnesses are the two wrappers the daemon puts on a
-// failed execenv.Prepare / execenv.Reuse. Each opens the error at character
-// zero, and no other code path emits them, so the prefix alone establishes
-// that the run died setting up its workspace directory and never reached an
-// agent.
+// legacyEnvironmentPrepareWitnesses are the wrappers the daemon puts on a
+// failed execenv.Prepare / execenv.Reuse, and on a failed per-task temp dir.
+// Each opens the error at character zero, and no other code path emits them,
+// so the prefix alone establishes that the run died setting up its workspace
+// and never reached an agent. The temp-dir wrapper is the same phase: a full
+// /tmp reports "disk quota exceeded", and Classify's billing rule matches the
+// bare word "quota", which blamed the model account for a local disk.
 var legacyEnvironmentPrepareWitnesses = []string{
 	"prepare execution environment:",
 	"reuse execution environment:",
+	"prepare task temp dir:",
 }
 
 // isCursorProviderNetworkError recognizes captured Cursor provider errors,
@@ -886,6 +932,11 @@ func isAntigravityEligibilityEOF(lower string) bool {
 // verbatim.
 const AntigravityTransientFailurePrefix = "agy provider request failed mid-turn"
 
+// CodexRoutingFailurePrefix opens the error the Codex adapter reports when a
+// turn could not reach the provider and started no tool (pkg/agent/codex.go).
+// Lowercase for the same reason as AntigravityTransientFailurePrefix.
+const CodexRoutingFailurePrefix = "codex could not reach its provider before any tool ran"
+
 func isPiProviderNetworkError(lower string) bool {
 	for _, message := range []string{"connection error.", "request timed out."} {
 		if lower == message ||
@@ -1009,6 +1060,9 @@ var legacyTokenRateLimitReasons = map[string]bool{
 // reporting.
 func NormalizeDaemonReason(reason, rawError string) Reason {
 	rawError = WithoutCodebuddyProtocolSummary(rawError)
+	if reason == ReasonAgentProviderServerError.String() && isTraePromptResourceDenied(strings.TrimSpace(rawError)) {
+		return ReasonAgentProviderAuthOrAccess
+	}
 	// Older daemons treated the billing rejection as a rate limit because
 	// they only recognized the numeric status and the structured balance code.
 	if reason == ReasonAgentProviderCapacityOrRateLimit.String() &&

@@ -11,7 +11,6 @@ import (
 	"github.com/multica-ai/multica/server/internal/attribution"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
-	"github.com/multica-ai/multica/server/pkg/redact"
 )
 
 // IssueCompletedUnreadSource returns the completion's latest agent comment,
@@ -145,7 +144,7 @@ func lockCompletionIssue(ctx context.Context, q *db.Queries, taskID pgtype.UUID)
 // writeIssueCompletion makes the result and its directed receipt inseparable
 // from the status transition. A failed write leaves the task running for the
 // daemon's ordinary retry, with no comment or completion event to misroute.
-func writeIssueCompletion(ctx context.Context, q *db.Queries, task db.AgentTaskQueue, output string) (*agentCommentWrite, error) {
+func writeIssueCompletion(ctx context.Context, q *db.Queries, task db.AgentTaskQueue, finalReply string) (*agentCommentWrite, error) {
 	issue, err := q.GetIssue(ctx, task.IssueID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -159,42 +158,78 @@ func writeIssueCompletion(ctx context.Context, q *db.Queries, task db.AgentTaskQ
 	var write *agentCommentWrite
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		write, err = writeCompletionFallback(ctx, q, issue, task, output)
-		if err != nil || write == nil {
-			return nil, err
+		if finalReply == "" || HasWakeupCheckin(task) {
+			return nil, nil
 		}
-		comment = write.created.Comment()
+		if slices.ContainsFunc(util.ParseMentions(finalReply), func(m util.Mention) bool {
+			return m.Type == "agent" || m.Type == "squad"
+		}) {
+			// Posting the reserved handoff starts the next run after commit.
+			// Request settlement then decides whether anyone took it over.
+			return nil, nil
+		}
+		comment = db.Comment{
+			ID: FinalReplyID(task.ID), IssueID: issue.ID, WorkspaceID: issue.WorkspaceID,
+			AuthorID: task.AgentID, Content: finalReply, ParentID: task.TriggerCommentID, SourceTaskID: task.ID,
+		}
 	case err != nil:
 		return nil, err
-	case comment.DeletedAt.Valid || comment.IssueID != issue.ID:
+	case comment.DeletedAt.Valid || comment.IssueID != issue.ID || HasWakeupCheckin(task):
 		return nil, nil
-	}
-	if HasWakeupCheckin(task) {
-		return write, nil
 	}
 	targets, directed, err := IssueCompletedUnreadScope(ctx, q, comment)
 	if err != nil || !directed {
-		return write, err
-	}
-	if err := CaptureDirectedIssueCompletion(ctx, q, task.ID, comment, targets, write != nil); err != nil {
 		return nil, err
 	}
-	if write != nil {
-		settle := true
-		for _, m := range util.ParseMentions(comment.Content) {
-			if m.Type == "agent" || m.Type == "squad" {
-				settle = false
-				break
-			}
+	if comment.ID == FinalReplyID(task.ID) && finalReply != "" {
+		write, err = writeAgentComment(ctx, q, issue, db.CreateCommentParams{
+			ID: comment.ID, AuthorID: task.AgentID, Content: finalReply, Type: "comment",
+			ParentID: task.TriggerCommentID, SourceTaskID: task.ID,
+		}, q.CreateComment)
+		if err != nil {
+			return nil, err
 		}
-		var active bool
-		if settle {
-			active, err = IssueHasActiveWorkInTx(ctx, nil, q, db.IssueHasActiveWorkParams{IssueID: issue.ID, ExcludeTaskID: task.ID})
+		comment = write.created.Comment()
+		request, err := q.MarkOwedReplyPosted(ctx, db.MarkOwedReplyPostedParams{IssueID: issue.ID, CommentID: comment.ID})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := q.SupersedePendingReports(ctx, db.SupersedePendingReportsParams{
+			IssueID: issue.ID, RequestTaskID: request, RunIds: []pgtype.UUID{task.ID},
+		}); err != nil {
+			return nil, err
+		}
+	}
+	unreadTargets := targets
+	if write != nil {
+		request, err := q.GetTaskRequest(ctx, task.ID)
+		if err != nil {
+			return nil, err
+		}
+		requester, requesterID, err := ResolveIssueRunRequester(ctx, q, issue.WorkspaceID, request)
+		if err != nil {
+			return nil, err
+		}
+		if requester != "" && !slices.Contains(targets, requesterID) {
+			subscribed, err := q.IsIssueSubscriber(ctx, db.IsIssueSubscriberParams{
+				IssueID: issue.ID, UserType: "member", UserID: requesterID,
+			})
 			if err != nil {
 				return nil, err
 			}
+			if subscribed {
+				unreadTargets = append(slices.Clone(targets), requesterID)
+			}
 		}
-		if err := ApplyIssueCommentBoundary(ctx, q, issue.WorkspaceID, issue.ID, comment.ID, false, settle, active); err != nil {
+	}
+	if err := CaptureDirectedIssueCompletion(ctx, q, task.ID, comment, unreadTargets, write != nil); err != nil {
+		return nil, err
+	}
+	if write != nil {
+		// Mark this comment only, preserving any unrelated legacy pending.
+		if err := q.MarkIssueCommentSettled(ctx, db.MarkIssueCommentSettledParams{
+			IssueID: issue.ID, WorkspaceID: issue.WorkspaceID, CommentID: comment.ID,
+		}); err != nil {
 			return nil, err
 		}
 		if err := write.deliverDirectedResult(ctx, q, targets); err != nil {
@@ -204,39 +239,27 @@ func writeIssueCompletion(ctx context.Context, q *db.Queries, task db.AgentTaskQ
 	return write, nil
 }
 
-func writeCompletionFallback(ctx context.Context, q *db.Queries, issue db.Issue, task db.AgentTaskQueue, output string) (*agentCommentWrite, error) {
-	if output == "" {
-		return nil, nil
+func ResolveIssueRunRequester(ctx context.Context, q *db.Queries, workspaceID, taskID pgtype.UUID) (string, pgtype.UUID, error) {
+	if !taskID.Valid {
+		return "", pgtype.UUID{}, nil
 	}
-	if HasWakeupCheckin(task) {
-		hasSupplement, err := q.TaskHasSupplement(ctx, task.ID)
-		if err != nil || !hasSupplement {
-			return nil, err
-		}
-	}
-	noAction, noActionErr := HasSquadLeaderNoActionEvaluationForTask(ctx, q, task)
-	commented, commentedErr := q.HasAgentCommentedSince(ctx, db.HasAgentCommentedSinceParams{
-		IssueID: issue.ID, AuthorID: task.AgentID, Since: task.StartedAt,
+	facts, err := q.GetDelegatedSubscriptionFacts(ctx, db.GetDelegatedSubscriptionFactsParams{
+		OriginTaskID: taskID, WorkspaceID: workspaceID, ThroughWakeups: true,
 	})
-	if noAction || commented {
-		return nil, nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", pgtype.UUID{}, nil
 	}
-	body := util.DecodeEscapedAgentOutput(output)
-	if task.TriggerCommentID.Valid && isTrivialDoneOutput(body) {
-		return nil, nil
-	}
-	// Redact before bounding the output so no raw stream excerpt escapes.
-	content := truncateFallbackCommentBody(redact.Prose(body), maxSynthesizedFallbackCommentRunes)
-	if content == "" {
-		return nil, nil
-	}
-	write, err := writeAgentComment(ctx, q, issue, task.AgentID, content, "comment", task.TriggerCommentID, task.ID)
 	if err != nil {
-		return nil, err
+		return "", pgtype.UUID{}, err
 	}
-	// An inconclusive guard cannot authorize starting another agent.
-	write.dispatch = noActionErr == nil && commentedErr == nil
-	return write, nil
+	requester, ok := attribution.HumanRequester(attribution.RequesterFacts{
+		Originator: facts.OriginatorUserID, RootSource: attribution.Source(facts.RootSource.String),
+		RootMemberWakeup: facts.RootMemberWakeup,
+	})
+	if ok {
+		return util.UUIDToString(requester), facts.OriginatorUserID, nil
+	}
+	return "", facts.OriginatorUserID, nil
 }
 
 // ResolveAgentQuestionRecipients is the shared recipient policy for question
@@ -249,28 +272,19 @@ func ResolveAgentQuestionRecipients(ctx context.Context, queries *db.Queries, wo
 	if parentID != "" {
 		if parent, err := queries.GetCommentInWorkspace(ctx, db.GetCommentInWorkspaceParams{
 			ID: util.MustParseUUID(parentID), WorkspaceID: ws,
-		}); err == nil && parent.AuthorType == "member" && !parent.DeletedAt.Valid {
+		}); err == nil && parent.AuthorType == "member" && !parent.DeletedAt.Valid && parent.IssueID == util.MustParseUUID(issueID) {
 			return []string{util.UUIDToString(parent.AuthorID)}, nil
 		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
 	}
-	var runsAs pgtype.UUID
-	if sourceTaskID != "" {
-		facts, err := queries.GetDelegatedSubscriptionFacts(ctx, db.GetDelegatedSubscriptionFactsParams{
-			OriginTaskID: util.MustParseUUID(sourceTaskID), WorkspaceID: ws, ThroughWakeups: true,
-		})
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		if requester, ok := attribution.HumanRequester(attribution.RequesterFacts{
-			Originator:       facts.OriginatorUserID,
-			RootSource:       attribution.Source(facts.RootSource.String),
-			RootMemberWakeup: facts.RootMemberWakeup,
-		}); ok {
-			return []string{util.UUIDToString(requester)}, nil
-		}
-		runsAs = facts.OriginatorUserID
+	taskID, _ := util.ParseUUID(sourceTaskID)
+	requester, runsAs, err := ResolveIssueRunRequester(ctx, queries, ws, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if requester != "" {
+		return []string{requester}, nil
 	}
 	issue, err := queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
 		ID: util.MustParseUUID(issueID), WorkspaceID: ws,
