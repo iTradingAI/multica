@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Lock, Search, X } from "@multica/ui/icons";
 import { prefersReducedMotion } from "@multica/core/appearance";
-import { MULTICA_V1_FLAG } from "@multica/core/feature-flags";
+import { useV1LayoutOverride } from "@multica/core/navigation";
 import { useCurrentWorkspace, useWorkspacePaths } from "@multica/core/paths";
 import { useCurrentMember } from "@multica/core/permissions";
 import { isImeComposing } from "@multica/core/utils";
@@ -33,6 +33,8 @@ import { BillingTab } from "./billing-tab";
 import {
   SETTINGS_ANCHOR_ATTR,
   SettingsHeaderContext,
+  SettingsLoadError,
+  SettingsTab,
   type SettingsHeaderSlots,
 } from "./settings-layout";
 import { searchSettings } from "./settings-search";
@@ -45,7 +47,7 @@ import {
 import { wakeupsHref } from "../../autopilots/components/wakeups-tab";
 import { CollapsedNavTrigger, PageHeader } from "../../layout/page-header";
 import { PanelHeader } from "../../layout/panel-nav";
-import { useListColumnCollapsed } from "../../layout/app-shell-context";
+import { useAppShell, useListColumnCollapsed } from "../../layout/app-shell-context";
 import { ListColumn } from "../../layout/list-column";
 import { WorkspaceAvatar } from "../../workspace/workspace-avatar";
 import { useT } from "../../i18n";
@@ -129,12 +131,21 @@ export function SettingsPage({
 }: SettingsPageProps = {}) {
   const { t } = useT("settings");
   const workspace = useCurrentWorkspace();
-  const { role, isLoading: roleLoading } = useCurrentMember(workspace?.id ?? "");
+  const {
+    role,
+    isLoading: roleLoading,
+    isError: roleLoadError = false,
+    isFetching: roleFetching = false,
+    refetch: refetchRole,
+  } = useCurrentMember(workspace?.id ?? "");
+  const [roleRetrying, setRoleRetrying] = useState(false);
   const isMember = role === "member";
   const isGuest = role === "guest";
   const navigation = useNavigation();
   const paths = useWorkspacePaths();
-  const v1Enabled = workspace?.feature_flags?.[MULTICA_V1_FLAG] === true;
+  const shell = useAppShell();
+  const { v1LayoutEnabled } = useV1LayoutOverride(workspace);
+  const v1Enabled = shell ? shell.v1Enabled : v1LayoutEnabled;
   const sidebar = useSidebarSafe();
   const hideInnerListColumn = v1Enabled && !sidebar?.isCompact;
   const listCollapsed = useListColumnCollapsed();
@@ -247,7 +258,7 @@ export function SettingsPage({
           data-active={isActive ? "true" : "false"}
           aria-current={isActive ? "page" : undefined}
           className={cn(
-            "flex min-h-7 items-center gap-2.5 rounded-nav-item px-2.5 py-1 text-label transition-[background-color,color,box-shadow] duration-150 ease-ui-out outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none",
+            "flex min-h-7 items-center gap-2 rounded-nav-item px-2.5 py-1 text-label transition-[background-color,color,box-shadow] duration-150 ease-ui-out outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none",
             isActive
               ? "bg-surface font-medium text-foreground shadow-surface ring-1 ring-surface-border"
               : "text-nav-item hover:bg-nav-item-hover hover:text-nav-item-hover-foreground",
@@ -434,12 +445,12 @@ export function SettingsPage({
                     <section
                       key={id}
                       aria-labelledby={id}
-                      className={cn(subgroupIndex > 0 && "mt-3.5")}
+                      className={cn(subgroupIndex > 0 && "mt-3")}
                     >
                       <div
                         className={cn(
                           "mb-1 flex h-5 min-w-0 items-center px-2.5",
-                          isWorkspaceHead ? "gap-2.5" : "gap-1.5",
+                          isWorkspaceHead ? "gap-2" : "gap-1.5",
                         )}
                       >
                         {isWorkspaceHead ? (
@@ -542,9 +553,24 @@ export function SettingsPage({
             className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]"
           >
             <div className="mx-auto w-full max-w-(--settings-column) px-4 pb-12 pt-3 sm:px-6 md:px-10 md:pb-14 md:pt-4">
-              {roleLoading && active.scopeKey === "workspace"
-                ? null
-                : renderTabContent(active.value, extraDeviceTabs)}
+              {active.scopeKey === "workspace" &&
+              active.value !== "taxonomy" &&
+              (roleLoadError || roleRetrying) ? (
+                <SettingsTab title={active.label} scope="workspace">
+                  <SettingsLoadError
+                    message={t(($) => $.members.members_load_failed)}
+                    retryLabel={t(($) => $.members.retry)}
+                    retrying={roleFetching || roleRetrying}
+                    onRetry={() => {
+                      if (!refetchRole) return;
+                      setRoleRetrying(true);
+                      void refetchRole().finally(() => setRoleRetrying(false));
+                    }}
+                  />
+                </SettingsTab>
+              ) : roleLoading && active.scopeKey === "workspace" ? null : (
+                renderTabContent(active.value, extraDeviceTabs)
+              )}
             </div>
           </div>
         </SettingsHeaderContext.Provider>

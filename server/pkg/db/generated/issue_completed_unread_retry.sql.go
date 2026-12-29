@@ -42,6 +42,23 @@ func (q *Queries) DeleteIssueCompletedUnreadRetry(ctx context.Context, arg Delet
 	return err
 }
 
+const finishIssueCompletedUnreadRetry = `-- name: FinishIssueCompletedUnreadRetry :exec
+UPDATE issue_completed_unread_retry
+SET next_attempt_at = 'infinity'::timestamptz
+WHERE issue_id = $1 AND source_id = $2
+`
+
+type FinishIssueCompletedUnreadRetryParams struct {
+	IssueID  pgtype.UUID `json:"issue_id"`
+	SourceID pgtype.UUID `json:"source_id"`
+}
+
+// Keep the frozen audience as evidence for request settlement arriving later.
+func (q *Queries) FinishIssueCompletedUnreadRetry(ctx context.Context, arg FinishIssueCompletedUnreadRetryParams) error {
+	_, err := q.db.Exec(ctx, finishIssueCompletedUnreadRetry, arg.IssueID, arg.SourceID)
+	return err
+}
+
 const getIssueCompletedUnreadRetry = `-- name: GetIssueCompletedUnreadRetry :one
 SELECT issue_id, source_id, workspace_id, comment_id, agent_id, task_id, selected, target_user_ids, eligible_user_ids, next_attempt_at FROM issue_completed_unread_retry
 WHERE issue_id = $1 AND source_id = $2
@@ -70,11 +87,35 @@ func (q *Queries) GetIssueCompletedUnreadRetry(ctx context.Context, arg GetIssue
 	return i, err
 }
 
+const hasPendingReportForCompletedUnread = `-- name: HasPendingReportForCompletedUnread :one
+SELECT EXISTS (
+    SELECT 1 FROM issue_pending_report
+    WHERE issue_id = $1 AND workspace_id = $2 AND comment_id = $3
+)::boolean
+`
+
+type HasPendingReportForCompletedUnreadParams struct {
+	IssueID     pgtype.UUID `json:"issue_id"`
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	CommentID   pgtype.UUID `json:"comment_id"`
+}
+
+func (q *Queries) HasPendingReportForCompletedUnread(ctx context.Context, arg HasPendingReportForCompletedUnreadParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPendingReportForCompletedUnread, arg.IssueID, arg.WorkspaceID, arg.CommentID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listDueIssueCompletedUnreadRetries = `-- name: ListDueIssueCompletedUnreadRetries :many
-SELECT issue_id, source_id, workspace_id
-FROM issue_completed_unread_retry
-WHERE next_attempt_at <= now()
-ORDER BY next_attempt_at, issue_id, source_id
+SELECT r.issue_id, r.source_id, r.workspace_id
+FROM issue_completed_unread_retry r
+WHERE r.next_attempt_at <= now()
+  AND NOT EXISTS (
+      SELECT 1 FROM issue_pending_report p
+      WHERE p.issue_id = r.issue_id AND p.workspace_id = r.workspace_id AND p.comment_id = r.comment_id
+  )
+ORDER BY r.next_attempt_at, r.issue_id, r.source_id
 LIMIT $1
 `
 
@@ -106,11 +147,18 @@ func (q *Queries) ListDueIssueCompletedUnreadRetries(ctx context.Context, batchS
 
 const listIssueCompletedUnreadEligibleUsers = `-- name: ListIssueCompletedUnreadEligibleUsers :many
 SELECT s.user_id
-FROM issue_subscriber s
-JOIN member m ON m.workspace_id = $1 AND m.user_id = s.user_id
+FROM issue i
+JOIN issue_subscriber s ON s.issue_id = i.id
+JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = i.workspace_id
 LEFT JOIN notification_preference np
   ON np.workspace_id = m.workspace_id AND np.user_id = s.user_id
-WHERE s.issue_id = $2
+WHERE i.id = $1 AND i.workspace_id = $2
+  AND m.role IN ('owner', 'admin', 'member', 'guest')
+  AND ((m.role <> 'guest' AND p.visibility IS DISTINCT FROM 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.user_id = m.user_id))
   AND s.user_type = 'member'
   AND s.unsubscribed_at IS NULL
   AND s.reason <> 'delegated'
@@ -120,8 +168,8 @@ WHERE s.issue_id = $2
 `
 
 type ListIssueCompletedUnreadEligibleUsersParams struct {
-	WorkspaceID   pgtype.UUID   `json:"workspace_id"`
 	IssueID       pgtype.UUID   `json:"issue_id"`
+	WorkspaceID   pgtype.UUID   `json:"workspace_id"`
 	Selected      bool          `json:"selected"`
 	TargetUserIds []pgtype.UUID `json:"target_user_ids"`
 }
@@ -130,8 +178,8 @@ type ListIssueCompletedUnreadEligibleUsersParams struct {
 // current eligibility so new subscriptions and preference changes cannot widen it.
 func (q *Queries) ListIssueCompletedUnreadEligibleUsers(ctx context.Context, arg ListIssueCompletedUnreadEligibleUsersParams) ([]pgtype.UUID, error) {
 	rows, err := q.db.Query(ctx, listIssueCompletedUnreadEligibleUsers,
-		arg.WorkspaceID,
 		arg.IssueID,
+		arg.WorkspaceID,
 		arg.Selected,
 		arg.TargetUserIds,
 	)

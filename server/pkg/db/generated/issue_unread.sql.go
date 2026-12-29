@@ -127,13 +127,25 @@ JOIN issue_subscriber s
  AND s.unsubscribed_at IS NULL
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = i.workspace_id
 LEFT JOIN notification_preference np
   ON np.workspace_id = i.workspace_id AND np.user_id = s.user_id
 WHERE i.id = $4
+  AND m.role IN ('owner', 'admin', 'member', 'guest')
+  AND ((m.role <> 'guest' AND p.visibility IS DISTINCT FROM 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.user_id = m.user_id))
   AND ($5::uuid[] IS NULL OR s.user_id = ANY($5::uuid[]))
   AND (
       s.user_id = ANY($6::uuid[])
-      OR np.preferences->>'squad_handoffs' = 'all'
+      OR (
+          np.preferences->>'squad_handoffs' = 'all'
+          AND (
+              $5::uuid[] IS NOT NULL
+              OR $7::boolean
+          )
+      )
   )
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,
@@ -155,12 +167,13 @@ RETURNING workspace_id, user_id
 `
 
 type MarkIssueUnreadForSelectedSubscribersParams struct {
-	Outcome         string        `json:"outcome"`
-	AgentID         pgtype.UUID   `json:"agent_id"`
-	TaskID          pgtype.UUID   `json:"task_id"`
-	IssueID         pgtype.UUID   `json:"issue_id"`
-	EligibleUserIds []pgtype.UUID `json:"eligible_user_ids"`
-	TargetUserIds   []pgtype.UUID `json:"target_user_ids"`
+	Outcome              string        `json:"outcome"`
+	AgentID              pgtype.UUID   `json:"agent_id"`
+	TaskID               pgtype.UUID   `json:"task_id"`
+	IssueID              pgtype.UUID   `json:"issue_id"`
+	EligibleUserIds      []pgtype.UUID `json:"eligible_user_ids"`
+	TargetUserIds        []pgtype.UUID `json:"target_user_ids"`
+	IncludeLiveFollowers bool          `json:"include_live_followers"`
 }
 
 type MarkIssueUnreadForSelectedSubscribersRow struct {
@@ -170,8 +183,9 @@ type MarkIssueUnreadForSelectedSubscribersRow struct {
 
 // Marks an issue unread only for explicitly targeted active member subscribers
 // (e.g. directed @member mentions or an addressed agent_question) and
-// subscribers who opted into verbose squad_handoffs ("all"). Quiet bystanders
-// stay undisturbed (MUL-11687).
+// subscribers who opted into verbose squad_handoffs ("all"), within the stored audience on replay, or when
+// @include_live_followers admits current followers on live delivery. Quiet bystanders stay undisturbed
+// (MUL-11687).
 func (q *Queries) MarkIssueUnreadForSelectedSubscribers(ctx context.Context, arg MarkIssueUnreadForSelectedSubscribersParams) ([]MarkIssueUnreadForSelectedSubscribersRow, error) {
 	rows, err := q.db.Query(ctx, markIssueUnreadForSelectedSubscribers,
 		arg.Outcome,
@@ -180,6 +194,7 @@ func (q *Queries) MarkIssueUnreadForSelectedSubscribers(ctx context.Context, arg
 		arg.IssueID,
 		arg.EligibleUserIds,
 		arg.TargetUserIds,
+		arg.IncludeLiveFollowers,
 	)
 	if err != nil {
 		return nil, err
@@ -209,7 +224,13 @@ JOIN issue_subscriber s
  AND s.unsubscribed_at IS NULL
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = i.workspace_id
 WHERE i.id = $4
+  AND m.role IN ('owner', 'admin', 'member', 'guest')
+  AND ((m.role <> 'guest' AND p.visibility IS DISTINCT FROM 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.user_id = m.user_id))
   AND ($5::uuid[] IS NULL OR s.user_id = ANY($5::uuid[]))
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,

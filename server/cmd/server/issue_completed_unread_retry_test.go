@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/service"
@@ -71,7 +72,9 @@ func TestTurnSettlement_CompletedUnreadRecovery(t *testing.T) {
 				commentID = fx.f.Comment(t, issueID, body, testutil.Cols{
 					"author_type": "agent", "author_id": fx.workerA, "source_task_id": taskID,
 				})
-				publishAgentCommentEvent(bus, issueID, commentID, fx.workerA, body, "comment", &taskID)
+				if tc.directed {
+					publishAgentCommentEvent(bus, issueID, commentID, fx.workerA, body, "comment", &taskID)
+				}
 			}
 
 			failureTable := "issue_unread"
@@ -121,6 +124,37 @@ func TestTurnSettlement_CompletedUnreadRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				return transitioned
+			}
+			if !tc.directed {
+				// R12 committed the comment, Inbox delivery, cursor and retry before
+				// trying the separate unread write. Reproduce that handoff at upgrade.
+				issue, ws, comment := util.MustParseUUID(issueID), util.MustParseUUID(fx.f.WorkspaceID), util.MustParseUUID(commentID)
+				agent, task := util.MustParseUUID(fx.workerA), util.MustParseUUID(taskID)
+				var notices inbox.Deferred
+				err := withIssueNotifyLock(ctx, testPool, q, ws, issue, func(qtx *db.Queries) error {
+					if err := qtx.MarkIssueCommentSettled(ctx, db.MarkIssueCommentSettledParams{IssueID: issue, WorkspaceID: ws, CommentID: comment}); err != nil {
+						return err
+					}
+					details, err := json.Marshal(map[string]string{"comment_id": commentID, inbox.SquadResultDetail: "true"})
+					if err != nil {
+						return err
+					}
+					createMemberInboxItem(ctx, qtx, &notices, target, fx.f.WorkspaceID,
+						events.Event{WorkspaceID: fx.f.WorkspaceID, ActorType: "agent", ActorID: fx.workerA}, issueID, "in_progress",
+						"new_comment", "info", "Completed unread recovery", body, details,
+						loadUserPrefs(ctx, qtx, fx.f.WorkspaceID, []string{target}))
+					return stageIssueCompletedUnread(ctx, qtx, db.IssueCompletedUnreadRetry{
+						IssueID: issue, WorkspaceID: ws, SourceID: comment, CommentID: comment, AgentID: agent, TaskID: task,
+						TargetUserIds: []pgtype.UUID{},
+					})
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				notices.Flush(bus)
+				if err := retryIssueCompletedUnread(ctx, testPool, q, bus, ws, issue, comment); err == nil {
+					t.Fatal("expected the original unread write to fail")
+				}
 			}
 			if !finish() || len(issueUnreadRows(t, issueID)) != 0 || len(deliveries) != 0 {
 				t.Fatal("first completion must commit without an unread row or event")

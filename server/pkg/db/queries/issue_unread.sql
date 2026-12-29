@@ -12,7 +12,13 @@ JOIN issue_subscriber s
  AND s.unsubscribed_at IS NULL
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = i.workspace_id
 WHERE i.id = sqlc.arg(issue_id)
+  AND m.role IN ('owner', 'admin', 'member', 'guest')
+  AND ((m.role <> 'guest' AND p.visibility IS DISTINCT FROM 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.user_id = m.user_id))
   AND (sqlc.narg(eligible_user_ids)::uuid[] IS NULL OR s.user_id = ANY(sqlc.narg(eligible_user_ids)::uuid[]))
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,
@@ -35,8 +41,9 @@ RETURNING workspace_id, user_id;
 -- name: MarkIssueUnreadForSelectedSubscribers :many
 -- Marks an issue unread only for explicitly targeted active member subscribers
 -- (e.g. directed @member mentions or an addressed agent_question) and
--- subscribers who opted into verbose squad_handoffs ("all"). Quiet bystanders
--- stay undisturbed (MUL-11687).
+-- subscribers who opted into verbose squad_handoffs ("all"), within the stored audience on replay, or when
+-- @include_live_followers admits current followers on live delivery. Quiet bystanders stay undisturbed
+-- (MUL-11687).
 INSERT INTO issue_unread (workspace_id, user_id, issue_id, outcome, agent_id, task_id, created_at)
 SELECT i.workspace_id, s.user_id, i.id, sqlc.arg(outcome)::text, sqlc.narg(agent_id)::uuid, sqlc.narg(task_id)::uuid, now()
 FROM issue i
@@ -46,13 +53,25 @@ JOIN issue_subscriber s
  AND s.unsubscribed_at IS NULL
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = i.workspace_id
 LEFT JOIN notification_preference np
   ON np.workspace_id = i.workspace_id AND np.user_id = s.user_id
 WHERE i.id = sqlc.arg(issue_id)
+  AND m.role IN ('owner', 'admin', 'member', 'guest')
+  AND ((m.role <> 'guest' AND p.visibility IS DISTINCT FROM 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.user_id = m.user_id))
   AND (sqlc.narg(eligible_user_ids)::uuid[] IS NULL OR s.user_id = ANY(sqlc.narg(eligible_user_ids)::uuid[]))
   AND (
       s.user_id = ANY(@target_user_ids::uuid[])
-      OR np.preferences->>'squad_handoffs' = 'all'
+      OR (
+          np.preferences->>'squad_handoffs' = 'all'
+          AND (
+              sqlc.narg(eligible_user_ids)::uuid[] IS NOT NULL
+              OR @include_live_followers::boolean
+          )
+      )
   )
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,

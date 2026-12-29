@@ -23,6 +23,7 @@ import (
 	"github.com/multica-ai/multica/server/pkg/awakeclock"
 	"github.com/multica-ai/multica/server/pkg/filetouch"
 	"github.com/multica-ai/multica/server/pkg/redact"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // codexBlockedArgs are flags hardcoded by the daemon that must not be
@@ -49,11 +50,11 @@ const (
 const (
 	codexStderrTailBytes                  = 2048
 	defaultCodexSemanticInactivityTimeout = 10 * time.Minute
-	// defaultCodexFirstTurnNoProgressTimeout caps how long a turn may go
-	// without model progress after the app-server accepts turn/start. Its only
-	// job is to fail fast instead of waiting out
-	// defaultCodexSemanticInactivityTimeout, so it only has to stay well under
-	// that 10 minute backstop.
+	// defaultCodexFirstTurnNoProgressTimeout is how long a turn may go without
+	// model progress after the app-server accepts turn/start before the daemon
+	// checks it for signs of trouble. A turn with such a sign fails here instead
+	// of waiting out defaultCodexSemanticInactivityTimeout; a silent one gets
+	// more windows, see codexFirstTurnMaxWindows.
 	//
 	// 30s turned out to sit inside the normal range rather than above it: two
 	// independent field reports measured the first progress event landing just
@@ -61,7 +62,14 @@ const (
 	// healthy turns the watchdog killed. 60s clears that evidence with margin
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
-	defaultCodexHandshakeTimeout           = 30 * time.Second
+	// codexFirstTurnMaxWindows bounds the whole wait for the first output, in
+	// first-turn windows. A started turn may stay silent that long when nothing
+	// points to a failure: Codex reports nothing while the model works on its
+	// first output, so silence alone does not separate a slow model from a hung
+	// one (GH #13904). Six default windows outlast Codex's own 5 minute stream
+	// idle timeout, so Codex gets to report a dead stream itself.
+	codexFirstTurnMaxWindows     = 6
+	defaultCodexHandshakeTimeout = 30 * time.Second
 	// defaultCodexTurnInterruptTimeout gives app-server a short, bounded window to
 	// finish an interrupted turn and report its final token usage before the
 	// process is torn down. This mirrors the native Codex stop flow without
@@ -197,6 +205,13 @@ const CodexHandshakeTimeoutMarker = "codex app-server handshake timeout"
 // CodexGuardianRateLimitMarker identifies an in-turn approval retry loop that
 // the adapter stopped after repeated reviewer failures.
 const CodexGuardianRateLimitMarker = "codex Guardian approval rate-limit circuit open"
+
+// codexRoutingTimeoutError is how Codex reports that looking up the backend of
+// the signed-in ChatGPT workspace timed out. Codex does the lookup before each
+// model request and spends its own reconnects first, so a turn that ends on it
+// could not reach the provider. A failed remote compaction puts its own label
+// in front of the same sentence.
+const codexRoutingTimeoutError = "workspace routing discovery timed out"
 
 const codexGuardianRateLimitThreshold = 2
 const codexGuardianReviewDedupWindow = 32
@@ -340,6 +355,9 @@ type codexTimeoutDiagnostic struct {
 	// Codex sleep ended without its item/completed; Timeout then holds the
 	// awake time waited since the last sleep event.
 	SleepExpired bool
+	// ModelCatalogFailed records that Codex reported a model catalog failure
+	// during this turn, even if the stderr tail no longer shows it.
+	ModelCatalogFailed bool
 }
 
 // codexFirstItemWaitObservation records the interval from turn/started to the
@@ -823,7 +841,92 @@ func normalizeCodexMcpServerConfig(server map[string]any) map[string]any {
 		}
 	}
 	normalized["experimental_use_rmcp_client"] = true
+	if _, native := server["http_headers"]; !native {
+		translateCodexEnvHeaders(normalized)
+	}
 	return normalized
+}
+
+// codexEnvRefRe matches a header value that is exactly one environment
+// reference without a default.
+var codexEnvRefRe = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+
+// translateCodexEnvHeaders moves `${NAME}` header references into the keys
+// Codex resolves from its environment. The canonical config is written for
+// Claude Code, which expands `${NAME}` in headers; Codex sends `http_headers`
+// verbatim, so a bearer token written that way reaches the server as the
+// literal placeholder and the MCP handshake fails with 401.
+//
+//   - `Authorization: Bearer ${NAME}` becomes `bearer_token_env_var = "NAME"`.
+//   - A value that is exactly `${NAME}` becomes an `env_http_headers` entry.
+//   - Anything else stays static: text mixed with a reference, and references
+//     with a default (`${NAME:-default}`, `${NAME:-}`), which Codex cannot
+//     express.
+//
+// Keys the server config already sets explicitly win: a reference for the same
+// header, compared case-insensitively as Codex does, is dropped.
+//
+// Call it only for `http_headers` that came from the canonical `headers`.
+// Native `http_headers`, such as those merged in from the user's own Codex
+// config, are literal by definition.
+func translateCodexEnvHeaders(server map[string]any) {
+	headers, ok := server["http_headers"].(map[string]any)
+	if !ok || len(headers) == 0 {
+		return
+	}
+	envHeaders := map[string]any{}
+	taken := map[string]bool{}
+	if raw, exists := server["env_http_headers"]; exists {
+		existing, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		for name, variable := range existing {
+			envHeaders[name] = variable
+			taken[strings.ToLower(name)] = true
+		}
+	}
+	if _, ok := server["bearer_token_env_var"]; ok {
+		taken["authorization"] = true
+	}
+
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	static := make(map[string]any, len(headers))
+	for _, name := range names {
+		value, _ := headers[name].(string)
+		key := strings.ToLower(name)
+		ref, bearer := value, false
+		if key == "authorization" {
+			ref, bearer = strings.CutPrefix(value, "Bearer ")
+		}
+		match := codexEnvRefRe.FindStringSubmatch(ref)
+		switch {
+		case match == nil:
+			static[name] = headers[name]
+			continue
+		case taken[key]:
+			continue
+		case bearer:
+			server["bearer_token_env_var"] = match[1]
+		default:
+			envHeaders[name] = match[1]
+		}
+		taken[key] = true
+	}
+
+	if len(static) == 0 {
+		delete(server, "http_headers")
+	} else {
+		server["http_headers"] = static
+	}
+	if len(envHeaders) > 0 {
+		server["env_http_headers"] = envHeaders
+	}
 }
 
 func isMulticaMcpSelectorKey(k string) bool {
@@ -1094,7 +1197,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				// The stalled attempt already reached turn/started, so the prior
 				// thread may hold the submitted input or an unfinished turn.
 				// Resuming it again could duplicate that input; start a fresh
-				// thread instead and keep ResumeExpected so codexTurnInput
+				// thread instead and keep ResumeExpected so turnText
 				// prepends the caller's continuity notice about the lost
 				// context.
 				if attemptOpts.ResumeSessionID != "" {
@@ -1388,9 +1491,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			b.cfg.Logger.Debug("codex semantic activity observed", "activity", description)
 			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{activity: description})
 		},
-		onReconnect: func(reason string) {
+		onReconnect: func(reason string, counted bool) {
 			semanticObserved.Store(true)
-			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{reconnect: reason})
+			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{reconnect: reason, counted: counted})
 		},
 		onTurnDone: func(aborted bool) {
 			select {
@@ -1583,14 +1686,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// Whether that notice asks the agent to tell the USER is the caller's
 		// call, not ours: it depends on whether this surface's conversation is
 		// still readable, which this package cannot see (MUL-5722).
-		selectedPrompt := prompt
-		if opts.ResumeExpected && !resumed && opts.FreshFallbackPrompt != "" {
-			selectedPrompt = opts.FreshFallbackPrompt
-		}
-		turnPrompt := b.skillTurnPrompt(runCtx, c, selectedPrompt, opts)
+		prompt, opts.SkillInvocation = opts.promptForSession(prompt, resumed)
+		turnPrompt := b.skillTurnPrompt(runCtx, c, prompt, opts)
 		turnParams := map[string]any{
 			"threadId": threadID,
-			"input":    codexTurnInputWithFallback(turnPrompt, "", opts.ResumeExpected, resumed, opts.ResumeContinuityNotice),
+			"input":    opts.codexTurnInput(turnPrompt, resumed),
 		}
 		// Per-turn reasoning override. Mirrors the per-thread injection in
 		// startOrResumeThread; keeping both in sync is enforced by the
@@ -1602,11 +1702,17 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		waitingForTurn := true
 		var timeoutDiagnostic codexTimeoutDiagnostic
 		var processExitErr error
+		// A reused process still holds stderr from its earlier turns, which must
+		// not be blamed on this one.
+		var turnStderrStart int64
+		if warmHit {
+			turnStderrStart = proc.stderrBuf.TotalBytes()
+		}
 		finishFirstItemWait := func(outcome string) {
 			firstItemWait.finish(
 				time.Now(),
 				outcome,
-				classifyCodexStartupStderr(proc.stderrBuf.Tail(), strings.HasSuffix(outcome, "_timeout")),
+				classifyCodexStartupStderr(proc.stderrBuf.TailSince(turnStderrStart), strings.HasSuffix(outcome, "_timeout")),
 			)
 		}
 		finishTurn := func(aborted bool) {
@@ -1657,7 +1763,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				default:
 					closeProc() // flush os/exec stderr goroutine before sampling Tail
 					finalStatus = "failed"
-					finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.Tail()))
+					finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart)))
 					resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
 					return
 				}
@@ -1667,7 +1773,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		lastSemanticActivity := time.Now()
 		lastSemanticActivityDescription := "turn/start"
 		// lastReconnect is the latest reconnect reason since the last progress.
-		// Reconnects never postpone a watchdog; they only explain its timeout.
+		// Reconnects never reset the semantic timer.
 		lastReconnect := ""
 		semanticTimer := time.NewTimer(semanticInactivityTimeout)
 		defer semanticTimer.Stop()
@@ -1679,6 +1785,14 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		var firstTurnNoProgressTimer *time.Timer
 		var firstTurnNoProgressTimerC <-chan time.Time
 		firstTurnProgressObserved := false
+		firstTurnArmedAt := time.Now()
+		firstTurnRearmed := false
+		// Codex repeats its offline notice while it cannot connect and says
+		// nothing once it can, so one notice does not mean it is still offline.
+		var offlineSince time.Time
+		stillOffline := false
+		firstTurnLatest := firstTurnArmedAt.Add(codexFirstTurnMaxWindows * firstTurnNoProgressTimeout)
+		turnStarted := false
 		if waitingForTurn {
 			firstTurnNoProgressTimer = time.NewTimer(firstTurnNoProgressTimeout)
 			firstTurnNoProgressTimerC = firstTurnNoProgressTimer.C
@@ -1707,6 +1821,15 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			case event := <-semanticActivityCh:
 				if event.reconnect != "" {
 					lastReconnect = event.reconnect
+					if event.counted {
+						offlineSince = time.Time{}
+					} else if offlineSince.IsZero() {
+						offlineSince = time.Now()
+					} else if firstTurnNoProgressTimerC != nil && opts.FirstTurnNoProgressTimeout <= 0 &&
+						time.Since(offlineSince) >= firstTurnNoProgressTimeout {
+						stillOffline = true
+						resetTimer(firstTurnNoProgressTimer, 0)
+					}
 					break
 				}
 				activity := event.activity
@@ -1714,6 +1837,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				lastSemanticActivityDescription = activity
 				resetTimer(semanticTimer, sleep.semanticBudget(semanticInactivityTimeout))
 				if activity == "status:running" {
+					turnStarted = true
 					firstItemWait.start(time.Now(), c.activeTurnID())
 				} else if isCodexFirstTurnProgressActivity(activity) {
 					lastReconnect = ""
@@ -1728,13 +1852,33 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					}
 				}
 			case <-firstTurnNoProgressTimerC:
+				// Silence is not a failure, and neither is a counted retry:
+				// Codex bounds those itself. Only staying offline, a model
+				// catalog failure or a missing turn/started ends the turn now,
+				// and so does an explicit first-turn override.
+				if left := time.Until(firstTurnLatest); opts.FirstTurnNoProgressTimeout <= 0 && left > 0 && turnStarted &&
+					!stillOffline && !proc.stderrBuf.SignalSince(turnStderrStart) {
+					firstTurnRearmed = true
+					firstTurnNoProgressTimer.Reset(min(firstTurnNoProgressTimeout, left))
+					b.cfg.Logger.Info("codex still waiting for the first model output",
+						"pid", proc.cmd.Process.Pid,
+						"thread_id", threadID,
+						"turn_id", c.activeTurnID(),
+						"waited", time.Since(firstTurnArmedAt).Round(time.Millisecond).String(),
+					)
+					break
+				}
 				waitingForTurn = false
 				finishFirstItemWait("no_progress_timeout")
 				finalStatus = "timeout"
 				turnID := c.activeTurnID()
+				waited := firstTurnNoProgressTimeout
+				if firstTurnRearmed {
+					waited = time.Since(firstTurnArmedAt).Round(time.Millisecond)
+				}
 				timeoutDiagnostic = codexTimeoutDiagnostic{
 					Kind:          codexTimeoutFirstTurnNoProgress,
-					Timeout:       firstTurnNoProgressTimeout,
+					Timeout:       waited,
 					LastActivity:  lastSemanticActivityDescription,
 					LastReconnect: lastReconnect,
 					ThreadID:      threadID,
@@ -1746,6 +1890,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					"thread_id", threadID,
 					"turn_id", turnID,
 					"timeout", firstTurnNoProgressTimeout.String(),
+					"waited", waited.String(),
 					"last_activity", lastSemanticActivityDescription,
 					"last_reconnect", lastReconnect,
 				)
@@ -1866,11 +2011,13 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		}
 
 		if processExitErr != nil {
-			finalError = withAgentStderr(processExitErr.Error(), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.Tail()))
+			finalError = withAgentStderr(processExitErr.Error(), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart)))
 		}
-		stderrTail := sanitizeCodexDiagnostic(proc.stderrBuf.Tail())
+		stderrTail := sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart))
+		modelCatalogFailed := proc.stderrBuf.SignalSince(turnStderrStart)
 		if timeoutDiagnostic.Kind != codexTimeoutNone {
 			timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), b.cfg.commandAt(execPath), proc.cmd.Env, b.cfg.Logger)
+			timeoutDiagnostic.ModelCatalogFailed = modelCatalogFailed
 			finalError = buildCodexTimeoutDiagnosticError(timeoutDiagnostic, stderrTail)
 		}
 
@@ -1883,7 +2030,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// is gone, and a surviving app-server would race the retry.
 		startupRefreshRetrySafe := timeoutDiagnostic.Kind == codexTimeoutFirstTurnNoProgress &&
 			!firstTurnProgressObserved &&
-			strings.Contains(stderrTail, codexModelCatalogRefreshFailureSignal) &&
+			modelCatalogFailed &&
 			cleanupConfirmed && codexInitializeRetrySupported()
 		if startupRefreshRetrySafe {
 			b.cfg.Logger.Warn("codex startup model catalog refresh failure is retry safe",
@@ -1904,6 +2051,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			// progress so later turn stderr cannot pollute first-item telemetry.
 			if strings.HasSuffix(outcome, "_timeout") {
 				classification = classifyCodexStartupStderr(stderrTail, true)
+				// Later logs may have pushed the recorded failure out of the tail.
+				if modelCatalogFailed && classification.modelRefreshFailure == 0 {
+					classification.modelRefreshFailure = 1
+					classification.bareTimeout = 0
+				}
 			}
 			fields := []any{
 				"phase", "first_item_wait",
@@ -1944,7 +2096,18 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 		outputMu.Lock()
 		finalOutput := codexDeliverableOutput(output)
+		toolObserved := output.toolObserved
 		outputMu.Unlock()
+
+		// Tag the failure as retryable only when Codex itself ended the turn on
+		// a routing timeout and no tool or subagent started: resuming the
+		// session does not undo a call that already ran. A process exit is
+		// excluded because its error text carries unrelated stderr.
+		if finalStatus == "failed" && processExitErr == nil &&
+			strings.HasSuffix(finalError, codexRoutingTimeoutError) &&
+			!toolObserved && !c.hasUnfinishedBackgroundWork() {
+			finalError = taskfailure.CodexRoutingFailurePrefix + ": " + finalError
+		}
 
 		// Codex sometimes omits usage from JSON-RPC notifications, and can also
 		// omit the configured model when the agent relies on Codex's default.
@@ -2017,35 +2180,8 @@ func resolveCodexHandshakeTimeouts(opts ExecOptions) (time.Duration, time.Durati
 	return handshakeTimeout, threadHandshakeTimeout
 }
 
-// The continuity notice this backend prepends is supplied by the caller via
-// ExecOptions.ResumeContinuityNotice rather than written here. It used to be a
-// constant in this file that mirrored the daemon's, which meant two hand-kept
-// copies of the same paragraph and no way for this package to know which
-// surface it was running on — the wording is only correct if you know whether
-// the conversation is still readable (MUL-5722).
-
-// codexTurnInput builds the input content for the first turn/start. When a
-// resume was expected (resumeExpected) but the backend landed on a fresh thread
-// (!resumed), it prepends the caller's continuity notice so the run does not
-// silently continue as new. The notice is folded into the same text block as
-// the prompt to stay within the single-text-block turn input Codex accepts.
-//
-// An empty notice means the caller has already disclosed the loss in the prompt
-// itself, so this must add nothing — that is the whole guard against a turn
-// carrying the same paragraph twice.
-func codexTurnInput(prompt string, resumeExpected, resumed bool, notice string) []map[string]any {
-	return codexTurnInputWithFallback(prompt, "", resumeExpected, resumed, notice)
-}
-
-func codexTurnInputWithFallback(prompt, freshFallbackPrompt string, resumeExpected, resumed bool, notice string) []map[string]any {
-	text := prompt
-	if resumeExpected && !resumed {
-		if freshFallbackPrompt != "" {
-			text = freshFallbackPrompt
-		}
-		text = notice + text
-	}
-	return []map[string]any{{"type": "text", "text": text}}
+func (o *ExecOptions) codexTurnInput(prompt string, resumed bool) []map[string]any {
+	return []map[string]any{{"type": "text", "text": o.turnText(prompt, resumed)}}
 }
 
 // codexProjectDocMaxBytes replaces Codex's project_doc_max_bytes (32 KiB by
@@ -2068,7 +2204,7 @@ func codexThreadConfig() map[string]any {
 // transport/process failures fail fast because the app-server can no longer
 // answer a fresh start request. The returned threadID is what subsequent
 // turn/start calls must reference, and resumed indicates whether the prior
-// thread was picked up (only useful for logging).
+// thread was picked up so the caller can select the correct turn input.
 func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions, logger *slog.Logger) (string, bool, error) {
 	if priorThreadID := opts.ResumeSessionID; priorThreadID != "" {
 		// thread/resume reuses the thread's persisted model and reasoning
@@ -2270,12 +2406,14 @@ func stopTimer(timer *time.Timer) {
 	}
 }
 
-// codexFirstTurnNoProgressTimeout resolves the first-turn watchdog ceiling:
+// codexFirstTurnNoProgressTimeout resolves the first-turn watchdog window:
 // how long a turn may go without model progress after turn/start is accepted
-// before that one watchdog fails it. This is only the first-turn timer's own
-// duration — NOT the effective first-item wait. The semantic-inactivity timer
-// is armed concurrently (both start at the accepted turn/start),
-// so the real wait is min(this, semanticInactivityTimeout, execution timeout).
+// before that one watchdog checks it. The run loop fails the turn then, or
+// grants a silent turn another default window (codexFirstTurnMaxWindows).
+// This is only the first-turn timer's own duration — NOT the effective
+// first-item wait. The semantic-inactivity timer is armed concurrently (both
+// start at the accepted turn/start) and, like the execution timeout, can end
+// the turn first.
 // Raising the override above the semantic timeout therefore does not extend the
 // wait unless the semantic timeout is raised too; LoadConfig warns when it does
 // not. See the run loop's competing-timer select for the interaction.
@@ -2286,10 +2424,10 @@ func stopTimer(timer *time.Timer) {
 // past the default that the semantic-inactivity timeout alone can never raise
 // (GH #3262 / #5959).
 //
-// With no override the behaviour is byte-identical to before: the default
-// ceiling, which the configured semantic-inactivity timeout can only ever
-// shrink, never raise. The `* 4 / 5` cannot overflow here because that branch
-// only runs when 0 < semanticInactivityTimeout <= defaultCodexFirstTurnNoProgressTimeout.
+// With no override this is the default window, which the configured
+// semantic-inactivity timeout can only ever shrink, never raise. The `* 4 / 5`
+// cannot overflow here because that branch only runs when
+// 0 < semanticInactivityTimeout <= defaultCodexFirstTurnNoProgressTimeout.
 func codexFirstTurnNoProgressTimeout(semanticInactivityTimeout, configured time.Duration) time.Duration {
 	if configured > 0 {
 		return configured
@@ -2354,7 +2492,9 @@ func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail st
 	default:
 		msg = "codex timed out"
 	}
-	msg = appendCodexKnownStderrHint(msg, stderrTail)
+	if diag.ModelCatalogFailed {
+		msg += codexModelCatalogFailureHint
+	}
 	return withAgentStderr(msg, "codex", stderrTail)
 }
 
@@ -2381,12 +2521,7 @@ func formatCodexDiagnosticModel(model string) string {
 	return model
 }
 
-func appendCodexKnownStderrHint(msg, stderrTail string) string {
-	if strings.Contains(stderrTail, codexModelCatalogRefreshFailureSignal) {
-		return msg + "; diagnosis: Codex could not load its model catalog, which blocks the first turn. This is usually a transient network failure reaching the Codex service. Check network/proxy connectivity and retry the task, or switch to another runtime while the Codex service is unreachable"
-	}
-	return msg
-}
+const codexModelCatalogFailureHint = "; diagnosis: Codex could not load its model catalog, which blocks the first turn. This is usually a transient network failure reaching the Codex service. Check network/proxy connectivity and retry the task, or switch to another runtime while the Codex service is unreachable"
 
 func detectCodexVersionForDiagnostics(ctx context.Context, runtimeCmd Command, env []string, logger *slog.Logger) string {
 	versionCtx, cancel := context.WithTimeout(ctx, codexVersionDiagnosticTimeout)
@@ -2501,12 +2636,13 @@ func (s *codexSleep) expiry(normal time.Duration) (remaining, waited time.Durati
 	return max(0, normal-waited), waited, false
 }
 
-// codexWatchdogEvent is one observation for the turn watchdogs. Exactly one
-// field is set: activity describes semantic activity, reconnect carries the
-// reason of a retrying error notification.
+// codexWatchdogEvent is one observation for the turn watchdogs: activity
+// describes semantic activity, reconnect carries the reason of a retrying
+// error notification, and counted marks a reconnect with an N/M attempt count.
 type codexWatchdogEvent struct {
 	activity  string
 	reconnect string
+	counted   bool
 }
 
 func trySendWatchdogEvent(ch chan<- codexWatchdogEvent, event codexWatchdogEvent) {
@@ -2532,6 +2668,8 @@ type codexOutputSelection struct {
 	// startedToolCalls holds the call IDs whose start this turn observed, so
 	// their end can be told apart from an end that arrives without one.
 	startedToolCalls map[string]struct{}
+	// toolObserved is set by any tool call start or end in this turn.
+	toolObserved bool
 }
 
 func (s *codexOutputSelection) observeAgentMessage(text, phase string) {
@@ -2558,6 +2696,7 @@ func (s *codexOutputSelection) observeAgentMessage(text, phase string) {
 // The transcript is untouched: the text already reached the message channel,
 // and the clearing only affects what Result.Output may still adopt.
 func (s *codexOutputSelection) observeToolActivity(callID string, started bool) {
+	s.toolObserved = true
 	if started {
 		if callID != "" {
 			if s.startedToolCalls == nil {
@@ -2675,7 +2814,7 @@ type codexClient struct {
 	// onReconnect receives the reason of each retrying error notification.
 	// A reconnect proves the app-server is alive, not that the model made
 	// progress, so it is reported apart from onSemanticActivity.
-	onReconnect              func(reason string)
+	onReconnect              func(reason string, counted bool)
 	onTurnDone               func(aborted bool)
 	guardianRateLimitCircuit *codexGuardianRateLimitCircuit
 	onGuardianRateLimit      func()
@@ -4118,7 +4257,7 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 			c.cfg.Logger.Warn("codex error notification", "message", errMsg, "will_retry", willRetry)
 			if willRetry {
 				if c.onReconnect != nil {
-					c.onReconnect(codexReconnectReason(errMsg, params))
+					c.onReconnect(codexReconnectReason(errMsg, params), codexReconnectCounted(errMsg))
 				}
 			} else {
 				if c.onSemanticActivity != nil {
@@ -4639,6 +4778,15 @@ func codexReconnectReason(message string, params map[string]any) string {
 		reason += "; " + details
 	}
 	return sanitizeCodexDiagnostic(reason)
+}
+
+// codexReconnectCounted matches "Reconnecting... N/M" with 1 <= N <= M.
+func codexReconnectCounted(message string) bool {
+	rest, ok := strings.CutPrefix(message, "Reconnecting... ")
+	n, m, _ := strings.Cut(rest, "/")
+	attempt, errN := strconv.ParseUint(n, 10, 64)
+	limit, errM := strconv.ParseUint(m, 10, 64)
+	return ok && errN == nil && errM == nil && 1 <= attempt && attempt <= limit
 }
 
 func describeCodexItemProgressActivity(method, itemType, itemID string) string {

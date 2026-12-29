@@ -134,6 +134,8 @@ import type {
   WorkspaceMcpServer,
   AccountDeletionBlocker,
   AccountDeletionPreflight,
+  TwoFactorChallenge,
+  TwoFactorStatus,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -920,10 +922,21 @@ export type SidebarProjectPrefsDoc = z.infer<typeof SidebarProjectPrefsDocSchema
  * cleanly across rolling deploys.
  */
 export const V1SidebarPrefsDocSchema = z.object({
+  /** Legacy field preserved for backward-compatible migration of previously pinned agents/squads. */
   pinnedAgentKeys: z
     .array(z.unknown())
     .catch([])
     .transform((keys) => keys.filter((k): k is string => typeof k === "string")),
+  addedAgentKeys: z
+    .array(z.unknown())
+    .optional()
+    .catch(undefined)
+    .transform((keys) => keys?.filter((k): k is string => typeof k === "string")),
+  agentOrder: z
+    .array(z.unknown())
+    .optional()
+    .catch(undefined)
+    .transform((keys) => keys?.filter((k): k is string => typeof k === "string")),
   dismissedAgents: z
     .record(z.string(), z.unknown())
     .catch({})
@@ -950,6 +963,11 @@ export const V1SidebarPrefsDocSchema = z.object({
   projectsCollapsed: z.boolean().optional().catch(undefined),
   issuesCollapsed: z.boolean().optional().catch(undefined),
   inboxWorkingCollapsed: z.boolean().optional().catch(undefined),
+  inboxWorkingOthersCollapsed: z.boolean().optional().catch(undefined),
+  inboxNotificationsCompact: z.boolean().optional().catch(undefined),
+  inboxWorkingCompact: z.boolean().optional().catch(undefined),
+  inboxWorkingScope: z.enum(["mine", "workspace"]).optional().catch(undefined),
+  inboxWorkingShowInSidebar: z.boolean().optional().catch(undefined),
   showDocs: z.boolean().optional().catch(undefined),
   showAutomation: z.boolean().optional().catch(undefined),
   hiddenSections: z
@@ -1163,6 +1181,10 @@ export interface AppConfigResponse {
    * /api/theme-store. Off when the operator turned it off, and absent on older
    * servers, so the app shows no Browse entry and makes no store requests. */
   theme_store_enabled?: boolean;
+  /** Whether the sign-in page can offer signing in with a passkey alone
+   * (POST /auth/passkey/*). Absent on older servers and when the server has it
+   * off, so the page offers nothing. */
+  passkey_sign_in_available?: boolean;
   server_version?: string;
 }
 
@@ -1221,6 +1243,15 @@ const ChatQuickActionSchema = z.object({
   primary: z.boolean().optional(),
 }).loose();
 
+// A malformed quote only drops the quote line, never the message carrying it.
+const ChatQuotedMessageSchema = z.object({
+  id: z.string().min(1),
+  role: z.enum(["user", "assistant"]).optional().catch(undefined),
+  content: z.string().optional().catch(undefined),
+  attachment_name: z.string().optional().catch(undefined),
+  unavailable: z.boolean().optional().catch(undefined),
+}).loose().optional().catch(undefined);
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   chat_session_id: z.string(),
@@ -1240,6 +1271,7 @@ export const ChatMessageSchema = z.object({
   // must not hide the assistant reply that contains it.
   quick_actions: z.array(ChatQuickActionSchema).catch([]).optional().default([]),
   wakeup_id: z.string().nullish().catch(undefined),
+  quoted_message: ChatQuotedMessageSchema,
 }).loose();
 
 export const ChatMessageListSchema = z.array(ChatMessageSchema).default([]);
@@ -1375,6 +1407,8 @@ const AgentQuestionAnswerSchema = z.object({
     option_ids: z.array(z.string()).catch([]),
     other: z.string().optional().catch(undefined),
   })),
+  annotations: z.array(z.object({ quote: z.string(), note: z.string() })).optional().catch(undefined),
+  note: z.string().optional().catch(undefined),
 }).nullable().optional().catch(undefined);
 
 const CommentReplyActionItemSchema = z.discriminatedUnion("type", [
@@ -1561,6 +1595,7 @@ export const AppConfigSchema = z.object({
   issue_auto_title_llm_enabled: BooleanWithDefaultSchema(false),
   comment_delete_keep_replies_supported: BooleanWithDefaultSchema(false),
   theme_store_enabled: BooleanWithDefaultSchema(false),
+  passkey_sign_in_available: BooleanWithDefaultSchema(false),
   server_version: OptionalStringSchema,
 }).loose();
 
@@ -1590,6 +1625,7 @@ export const EMPTY_APP_CONFIG: AppConfigResponse = {
   // Fail closed: old servers delete a comment's replies with it.
   comment_delete_keep_replies_supported: false,
   theme_store_enabled: false,
+  passkey_sign_in_available: false,
   feature_flags: {},
 };
 
@@ -1760,6 +1796,7 @@ export const CommentTriggerOutcomeSchema = z.object({
   target_id: z.string(),
   status: z.string().default(""),
   reason_code: z.string().default(""),
+  source: z.string().optional().catch(undefined),
 }).loose();
 
 export const CommentTriggerPreviewSchema = z.object({
@@ -1994,10 +2031,22 @@ export const IssueSchema = z.object({
   source_context: IssueSourceContextSchema.optional().catch(undefined),
   // Detail-only lightweight origin metadata for autopilot-created issues.
   autopilot_origin: IssueAutopilotOriginSchema.optional().catch(undefined),
+  // Detail reads only. A malformed hint costs reserved space, not the issue.
+  sub_issue_layout: z
+    .object({ total: z.number().int().nonnegative(), groups: z.number().int().nonnegative() })
+    .optional()
+    .catch(undefined),
+}).loose();
+
+// A list row carries no description text: GET /api/issues sends the key with
+// null. A server that drops the key must not fail the row either, since one
+// failed row sends the whole page to EMPTY_LIST_ISSUES_RESPONSE.
+const IssueListRowSchema = IssueSchema.extend({
+  description: z.string().nullable().default(null),
 }).loose();
 
 export const ListIssuesResponseSchema = z.object({
-  issues: z.array(IssueSchema).default([]),
+  issues: z.array(IssueListRowSchema).default([]),
   total: z.number().default(0),
 }).loose();
 
@@ -2035,6 +2084,7 @@ const SearchIssueResultSchema = IssueSchema.extend({
 
 export const SearchIssuesResponseSchema = z.object({
   issues: z.array(SearchIssueResultSchema).default([]),
+  comments_incomplete: z.boolean().optional().catch(undefined),
 }).loose();
 
 export const EMPTY_SEARCH_ISSUES_RESPONSE: SearchIssuesResponse = {
@@ -2093,6 +2143,10 @@ export const ProjectSchema = z.object({
   }).optional().catch(undefined),
   checkin_enabled: z.boolean().optional().catch(false),
   checkin_interval_seconds: z.number().optional().catch(14400),
+  checkin_daily_time: z.object({
+    time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+    timezone: z.string().min(1),
+  }).optional().catch(undefined),
   checkin_paused_reason: z.string().nullable().optional().catch(null),
   checkin_last_checked_at: z.string().nullable().optional().catch(null),
   checkin_last_outcome: z.string().nullable().optional().catch(null),
@@ -2111,12 +2165,25 @@ export const EMPTY_PROJECT: Project = {
   created_at: "", updated_at: "", issue_count: 0, done_count: 0, resource_count: 0,
 };
 
+export const ProjectChatActivitySchema = z.array(z.object({
+  project_id: z.string().min(1),
+  title: z.string().min(1),
+  session_id: z.string().min(1),
+  message_id: z.string().nullable(),
+  failed: z.boolean(),
+  unread_failure: z.boolean(),
+  archived: z.boolean(),
+}));
+export type ProjectChatActivity = z.infer<typeof ProjectChatActivitySchema>[number];
+
 export const ListProjectsResponseSchema = z.object({
   projects: z.array(ProjectSchema).default([]),
   total: z.number().default(0),
 }).loose();
 
 export const ProjectCheckinStatusSchema = z.object({
+  instructions: z.string().optional().catch(undefined),
+  default_instructions: z.string().optional().catch(undefined),
   quiet: z.boolean().optional().catch(undefined),
   quiet_boundary: z.string().optional().catch(undefined),
   status: z.enum(["idle", "running", "silent", "reported", "failed", "timeout", "offline", "cancelled", "unknown"]).catch("unknown"),
@@ -2128,6 +2195,13 @@ export const ProjectCheckinStatusSchema = z.object({
   next_at: z.string().optional().catch(undefined),
   overdue: z.boolean().catch(false),
 });
+
+export const CompactProjectChatResponseSchema = z.object({
+  compacted: z.boolean().catch(false),
+  already_compact: z.boolean().catch(false),
+  summary_updated: z.boolean().catch(false),
+  notice_message: ChatMessageSchema.nullable().optional().catch(undefined),
+}).loose();
 
 export const ProjectActivityPageSchema = z.object({
   entries: z.array(z.object({
@@ -2738,6 +2812,7 @@ const TaskAttributionSchema = z.object({
   delegated_from_task_id: z.string().optional(),
   retry_of_task_id: z.string().optional(),
   rerun_of_task_id: z.string().optional(),
+  requested_at: z.string().optional().catch(undefined),
 }).loose();
 
 const TaskCancellationActorSchema = z.object({
@@ -2822,7 +2897,7 @@ export const AgentTaskSchema = z.object({
   durable_work_dir: z.string().optional().catch(undefined),
   relative_durable_work_dir: z.string().optional().catch(undefined),
   branch_name: z.string().optional().catch(undefined),
-  attribution: TaskAttributionSchema.optional(),
+  attribution: TaskAttributionSchema.optional().catch(undefined),
   // Per-run token usage. Same independent-degradation rule as the coverage
   // arrays above: usage is additive display metadata, so one malformed entry
   // must cost the row its usage figure, not erase the whole execution log.
@@ -2865,6 +2940,16 @@ export const WorkspaceWorkingAgentSchema = z.object({
 
 export const WorkspaceWorkingAgentListSchema = z.array(WorkspaceWorkingAgentSchema);
 
+// Agents the caller meets in content but cannot list (`/api/agent-names` GET).
+// Also parsed by mobile.
+export const AgentNameListSchema = z.array(
+  z.object({
+    id: z.string(),
+    name: z.string(),
+    avatar_url: z.string().nullable().optional().transform((v) => v ?? null).catch(null),
+  }).loose(),
+);
+
 export const ReassignTaskResponseSchema = z.object({
   cancelled_task: AgentTaskSchema,
   task: AgentTaskSchema,
@@ -2892,7 +2977,7 @@ export const TaskMessagePayloadSchema = z.object({
   issue_id: z.string().default(""),
   chat_session_id: z.string().optional(),
   seq: z.number().default(0),
-  type: z.enum(["text", "thinking", "tool_use", "tool_result", "error"]).catch("text"),
+  type: z.enum(["text", "thinking", "tool_use", "tool_result", "error", "notice"]).catch("text"),
   tool: z.string().optional(),
   content: z.string().optional(),
   input: z.record(z.string(), z.unknown()).optional(),
@@ -2971,6 +3056,7 @@ const CancelledChatMessageSchema = z.object({
   // Attachments detached from the deleted message so a restored draft can
   // re-bind them on re-send. Absent on servers that predate the field.
   attachments: z.array(AttachmentSchema).optional(),
+  quoted_message: ChatQuotedMessageSchema,
 }).loose();
 
 export const CancelTaskResponseSchema = AgentTaskSchema.extend({
@@ -3049,6 +3135,7 @@ const ChatDraftRestoreSchema = z.object({
   task_id: z.string().optional(),
   content: z.string().default(""),
   attachments: z.array(AttachmentSchema).optional(),
+  quoted_message: ChatQuotedMessageSchema,
   created_at: z.string().optional(),
 }).loose();
 
@@ -3073,6 +3160,7 @@ export const ChatQueuedTaskSchema: z.ZodType<ChatQueuedTask> = z.object({
     "project_checkin",
   ]).optional().catch(undefined),
   content: z.string().optional(),
+  quoted_message: ChatQuotedMessageSchema,
   wakeup_id: z.string().optional().catch(undefined),
 }).loose();
 
@@ -3462,6 +3550,8 @@ export const EMPTY_SQUAD_BRIEFS = { handoff_mode: "leader" as const, briefs: [] 
 //     so a future server-side rename of `status` must not knock this branch
 //     out. `.loose()` lets the field pass through unchanged for any other
 //     consumer.
+//   - The assignee only tells callers whose issue matched, so a missing or
+//     malformed one reads as unassigned rather than failing the body.
 
 export const DuplicateIssueErrorBodySchema = z.object({
   code: z.literal("active_duplicate_issue"),
@@ -3470,6 +3560,8 @@ export const DuplicateIssueErrorBodySchema = z.object({
     id: z.string(),
     identifier: z.string(),
     title: z.string(),
+    assignee_type: z.string().nullable().default(null).catch(null),
+    assignee_id: z.string().nullable().default(null).catch(null),
   }).loose(),
 }).loose();
 
@@ -3491,6 +3583,8 @@ export interface DuplicateIssueErrorBody {
     id: string;
     identifier: string;
     title: string;
+    assignee_type: string | null;
+    assignee_id: string | null;
   };
 }
 
@@ -3564,8 +3658,8 @@ export const EMPTY_LIST_WEBHOOK_DELIVERIES_RESPONSE: ListWebhookDeliveriesRespon
 
 // Autopilot list schema. Enums (`status`, `execution_mode`, `trigger_kinds`,
 // `last_run_status`) stay `z.string()` so future server-side values degrade
-// to a generic UI fallback. The three derived fields (trigger_kinds /
-// next_run_at / last_run_status) are list-endpoint-only and absent on older
+// to a generic UI fallback. The derived fields (trigger_kinds / next_run_at /
+// last_run_status / schedules) are list-endpoint-only and absent on older
 // servers — optional by contract, the list renders "—" without them.
 
 const AutopilotListItemSchema = z.object({
@@ -3589,6 +3683,11 @@ const AutopilotListItemSchema = z.object({
   trigger_kinds: z.array(z.string()).optional(),
   next_run_at: z.string().nullable().optional(),
   last_run_status: z.string().nullable().optional(),
+  // Only describes the row, so a malformed value must not cost the list.
+  schedules: z
+    .array(z.object({ cron_expression: z.string(), timezone: z.string().default("UTC") }))
+    .optional()
+    .catch(undefined),
   // Per-caller write capability; absent on older servers (treated as unknown).
   can_write: z.boolean().optional(),
   // Narrower per-caller access-management capability (detail endpoint only).
@@ -3721,6 +3820,7 @@ export const UserSchema = z.object({
   // No default: absence is the "server cannot track" signal. A malformed
   // value degrades to that state instead of discarding the whole user.
   whats_new_seen_version: z.string().nullable().optional().catch(undefined),
+  layout_tour_seen_at: z.string().nullable().optional().catch(undefined),
   // Same "absent means unsupported" contract as above.
   star_prompt_shown_count: z.number().int().nonnegative().optional().catch(undefined),
   star_prompt_last_shown_at: z.string().nullable().optional().catch(undefined),
@@ -3822,6 +3922,148 @@ export function parseAccountDeletionBlockers(body: unknown): AccountDeletionBloc
   return result.success ? (result.data.blockers as AccountDeletionBlocker[]) : null;
 }
 
+// Two-step verification (`/auth/two-factor`, `/api/me/two-factor/*`,
+// MUL-11964). Lenient like the rest, with one rule on top: an answer that
+// cannot be read never turns into a state the account is not in. A status
+// that fails to parse reads as "not available" and the settings section stays
+// hidden; a sign-in, setup or recovery-code answer that fails to parse is an
+// error, never an empty session, QR code or code list.
+
+export const TwoFactorPasskeySchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().catch(""),
+    created_at: z.string().catch(""),
+    last_used_at: z.string().nullable().catch(null),
+  })
+  .loose();
+
+// A server from before passkeys says nothing about methods. What it does say
+// then covers the authenticator app, the only method it has: offered when the
+// feature is, and on when two-step verification is.
+export const TwoFactorStatusSchema = z
+  .object({
+    available: z.boolean(),
+    enabled: z.boolean().default(false),
+    enabled_at: z.string().nullable().default(null),
+    recovery_codes_remaining: z.number().int().nonnegative().catch(0),
+    totp_available: z.boolean().optional(),
+    totp_enabled: z.boolean().optional(),
+    totp_enabled_at: z.string().nullable().optional(),
+    passkeys_available: z.boolean().catch(false).default(false),
+    // One unreadable passkey leaves the list empty rather than partly shown:
+    // which methods remain decides what may be removed.
+    passkeys: z.array(TwoFactorPasskeySchema).catch([]).default([]),
+  })
+  .loose()
+  .transform((status) => ({
+    ...status,
+    totp_available: status.totp_available ?? status.available,
+    totp_enabled: status.totp_enabled ?? status.enabled,
+    totp_enabled_at:
+      status.totp_enabled_at === undefined ? status.enabled_at : status.totp_enabled_at,
+  }));
+
+/** A server that does not have the feature: nothing is shown. */
+export const TWO_FACTOR_UNAVAILABLE: TwoFactorStatus = {
+  available: false,
+  enabled: false,
+  enabled_at: null,
+  recovery_codes_remaining: 0,
+  totp_available: false,
+  totp_enabled: false,
+  totp_enabled_at: null,
+  passkeys_available: false,
+  passkeys: [],
+};
+
+/** What a successful turn-off means, should its answer not parse. */
+export const TWO_FACTOR_TURNED_OFF: TwoFactorStatus = {
+  available: true,
+  enabled: false,
+  enabled_at: null,
+  recovery_codes_remaining: 0,
+  totp_available: true,
+  totp_enabled: false,
+  totp_enabled_at: null,
+  passkeys_available: false,
+  passkeys: [],
+};
+
+export const TwoFactorTotpSetupSchema = z
+  .object({
+    secret: z.string().min(1),
+    otpauth_url: z.string().min(1),
+    expires_in: z.number().positive().catch(900),
+  })
+  .loose();
+
+export const TwoFactorRecoveryCodesSchema = z
+  .object({
+    recovery_codes: z.array(z.string().min(1)).min(1),
+  })
+  .loose();
+
+// Adding a method answers with recovery codes only when that turned two-step
+// verification on, so an empty or missing list is a real answer here. A list
+// that is there but unreadable is still an error: its codes are shown once.
+export const TwoFactorNewRecoveryCodesSchema = z
+  .object({
+    recovery_codes: z.array(z.string().min(1)).default([]),
+  })
+  .loose();
+
+// `options` is the browser's WebAuthn input and is handed over as it is. It
+// only has to be an object that carries the challenge.
+export const PasskeyCeremonySchema = z
+  .object({
+    ceremony: z.string().min(1),
+    options: z.object({ challenge: z.string().min(1) }).loose(),
+    expires_in: z.number().positive().catch(300),
+  })
+  .loose();
+
+export const PasskeyRegistrationSchema = z
+  .object({
+    passkey: TwoFactorPasskeySchema,
+    recovery_codes: z.array(z.string().min(1)).default([]),
+  })
+  .loose();
+
+/** The session a completed second step returns; same shape as the first step's. */
+export const TwoFactorLoginResponseSchema = z
+  .object({
+    token: z.string().min(1),
+    user: UserSchema,
+  })
+  .loose();
+
+const TWO_FACTOR_DEFAULT_METHODS = ["totp", "recovery_code"];
+
+const TwoFactorRequiredBodySchema = z
+  .object({
+    code: z.literal("two_factor_required"),
+    challenge: z.string().min(1),
+    // A list that is missing or unreadable offers the two code methods rather
+    // than none. An empty or unknown-only list is kept as sent: the server
+    // did say what it accepts, and this client cannot provide it.
+    methods: z.array(z.string()).catch(TWO_FACTOR_DEFAULT_METHODS),
+    expires_in: z.number().positive().nullable().catch(null),
+  })
+  .loose();
+
+/**
+ * The challenge a 403 `two_factor_required` from `POST /auth/verify-code` or
+ * `POST /auth/google` carries: the first step passed, and the account asks for
+ * a second one before any session exists. Null for any other error body.
+ */
+export function parseTwoFactorRequired(body: unknown): TwoFactorChallenge | null {
+  const result = TwoFactorRequiredBodySchema.safeParse(body);
+  if (!result.success) return null;
+  const { challenge, methods, expires_in } = result.data;
+  return { challenge, methods, expiresIn: expires_in };
+}
+
 // Cross-workspace unread inbox summary (`/api/inbox/unread-summary` GET).
 // One entry per workspace the user belongs to that has unread items; the
 // sidebar derives the workspace-switcher dot from it. Lenient per the usual
@@ -3866,11 +4108,12 @@ export const EMPTY_ISSUE_UNREAD_PAGE: { items: IssueUnread[]; next_cursor: strin
   next_cursor: null,
 };
 
-// Reading one issue's notifications (`/api/inbox/issues/{id}/read` POST).
-// `count` is how many rows the write read; the client refreshes its inbox
-// caches only when it is above zero. A body without a usable count cannot say
-// that nothing changed, so the client treats it as unknown and refreshes.
-export const IssueInboxReadSchema = z
+// Reading one notification (`/api/inbox/{id}/read` POST) or one issue's
+// notifications (`/api/inbox/issues/{id}/read` POST). `count` is how many rows
+// the write read; zero lets the client skip refreshing its inbox caches. A body
+// without a usable count cannot say that nothing changed, so the client treats
+// it as unknown and refreshes.
+export const InboxReadSchema = z
   .object({
     count: z.number().int().nonnegative(),
   })
@@ -3879,6 +4122,16 @@ export const IssueInboxReadSchema = z
 // Deletion returns the number of notifications removed from the selected view.
 export const InboxDeleteSchema = z
   .object({ count: z.number().int().nonnegative() })
+  .loose();
+
+// Restoring a notification (`/api/inbox/{id}/unarchive`): whether the item is
+// still archived and how many notifications of its issue came back. A closed
+// question stays archived; older servers send no count.
+export const InboxUnarchiveSchema = z
+  .object({
+    archived: z.boolean().catch(false),
+    count: z.number().int().nonnegative().nullable().catch(null),
+  })
   .loose();
 
 // The viewer's subscribed issue ids (`/api/issues/subscribed` GET), behind the
@@ -3940,8 +4193,11 @@ export const InboxItemListSchema = z.array(
       read: z.boolean(),
       archived: z.boolean(),
       created_at: z.string(),
+      comment_id_borrowed: z.boolean().optional().catch(undefined),
       snoozed_until: z.string().nullish(),
       snoozed_at: z.string().nullish(),
+      settled_at: z.string().nullish().catch(null),
+      result_at: z.string().nullish().catch(null),
     })
     .loose(),
 );
@@ -4291,6 +4547,10 @@ export const WorkspaceSubscriptionEntitlementsSchema = z
     }),
   );
 
+const BillingInstantSchema = z
+  .string()
+  .refine((value) => !Number.isNaN(Date.parse(value)));
+
 export const WorkspaceSubscriptionSummarySchema = z
   .object({
     entitlement: WorkspaceSubscriptionEntitlementsSchema,
@@ -4334,6 +4594,8 @@ export const WorkspaceSubscriptionSummarySchema = z
       // Absent on a cloud that predates plan switching: no switch is offered.
       change_plan: z.boolean().optional(),
       check_plan_change: z.boolean().optional(),
+      // Absent on a cloud that predates scheduled plan changes.
+      cancel_scheduled_plan_change: z.boolean().optional().catch(undefined),
       // Absent on a cloud that predates add-ons; a malformed value offers none.
       purchase_autopilot_runs: z.boolean().optional().catch(undefined),
       // Absent on a cloud that predates starting a trial; malformed offers none.
@@ -4351,6 +4613,11 @@ export const WorkspaceSubscriptionSummarySchema = z
       .nullable()
       .optional()
       .catch(null),
+    // Absent on an older cloud; unknown then, and the trial is not offered as
+    // a way out of a used-up allowance.
+    autopilot_trial_runs: z.number().int().nonnegative().nullish().catch(null),
+    // Absent on an older cloud; the usage is then taken as current.
+    autopilot_period_start: z.string().nullish().catch(null),
     // Absent on an older cloud, and a malformed value reads as no hold: the
     // server still refuses the operations a hold blocks.
     plan_change: z
@@ -4360,6 +4627,18 @@ export const WorkspaceSubscriptionSummarySchema = z
         // the state that asks the user to wait rather than act.
         state: z.enum(["confirming", "unresolved"]).catch("confirming"),
         since: z.string().min(1),
+      })
+      .loose()
+      .nullable()
+      .optional()
+      .catch(null),
+    // Absent on a cloud that predates scheduled plan changes, and a malformed
+    // value reads as none: the current plan is in effect either way.
+    scheduled_plan_change: z
+      .object({
+        target_plan: z.string().min(1),
+        effective_at: BillingInstantSchema,
+        seats: z.number().int().positive().nullable().optional().catch(null),
       })
       .loose()
       .nullable()
@@ -4432,10 +4711,14 @@ export const WorkspaceSubscriptionSummarySchema = z
         purchaseSeats: value.available_actions.purchase_seats,
         changePlan: value.available_actions.change_plan ?? false,
         checkPlanChange: value.available_actions.check_plan_change ?? false,
+        cancelScheduledPlanChange:
+          value.available_actions.cancel_scheduled_plan_change ?? false,
         purchaseAutopilotRuns:
           value.available_actions.purchase_autopilot_runs ?? false,
         startTrial: value.available_actions.start_trial ?? false,
       },
+      autopilotTrialRuns: value.autopilot_trial_runs ?? null,
+      autopilotPeriodStart: value.autopilot_period_start ?? null,
       autopilotAddon: value.autopilot_addon
         ? {
             purchasedRuns: value.autopilot_addon.purchased_runs,
@@ -4448,6 +4731,13 @@ export const WorkspaceSubscriptionSummarySchema = z
             targetPlan: value.plan_change.target_plan,
             state: value.plan_change.state,
             since: value.plan_change.since,
+          }
+        : null,
+      scheduledPlanChange: value.scheduled_plan_change
+        ? {
+            targetPlan: value.scheduled_plan_change.target_plan,
+            effectiveAt: value.scheduled_plan_change.effective_at,
+            seats: value.scheduled_plan_change.seats ?? null,
           }
         : null,
       trial: value.trial
@@ -5033,6 +5323,9 @@ export const WorkspacePlanChangePreviewSchema = z
     next_invoice_amount: z.number().int().nonnegative(),
     invoice_now: z.boolean(),
     quoted_at: z.string().min(1),
+    // Absent when the change applies on confirmation. A malformed value fails
+    // the quote: its terms cannot be shown, so it must not be confirmed.
+    effective_at: BillingInstantSchema.nullable().optional(),
     // Absent on a cloud that predates add-ons.
     autopilot_runs_limit_after: z
       .number()
@@ -5058,6 +5351,7 @@ export const WorkspacePlanChangePreviewSchema = z
       nextInvoiceAmount: value.next_invoice_amount,
       invoiceNow: value.invoice_now,
       quotedAt: value.quoted_at,
+      effectiveAt: value.effective_at ?? null,
       autopilotRunsLimitAfter: value.autopilot_runs_limit_after ?? null,
     }),
   );
@@ -5071,6 +5365,7 @@ export const ChangeWorkspacePlanResponseSchema = z
     currency: z.string().regex(/^[a-z]{3}$/),
     proration_amount: z.number().int(),
     invoice_now: z.boolean(),
+    effective_at: BillingInstantSchema.nullable().optional(),
   })
   .loose()
   .transform(
@@ -5082,6 +5377,7 @@ export const ChangeWorkspacePlanResponseSchema = z
       currency: value.currency,
       prorationAmount: value.proration_amount,
       invoiceNow: value.invoice_now,
+      effectiveAt: value.effective_at ?? null,
     }),
   );
 
@@ -5654,12 +5950,15 @@ export const EMPTY_JOIN_SHARE_LINK_RESPONSE: {
   workspace_slug: "",
 };
 
+// A server from before this setting omits it; an unknown value reads the same.
+const SubIssueWakeTimingSchema = z.enum(["closed", "delivered"]).optional().catch(undefined);
+
 export const WakeupConditionSchema = z.union([
   z.object({ type: z.literal("issue_field"), field: z.literal("status"), value: z.string() }),
   z.object({ type: z.literal("issue_field"), field: z.literal("assignee"), assignee_type: z.enum(["member", "agent", "squad"]), assignee_id: z.string() }),
   z.object({ type: z.literal("issue_field"), field: z.literal("label"), label_id: z.string() }),
   z.object({ type: z.literal("issue_field"), field: z.literal("property"), property_id: z.string(), value: z.unknown() }),
-  z.object({ type: z.literal("children_done"), stage: z.number().int().nullish() }),
+  z.object({ type: z.literal("children_done"), stage: z.number().int().nullish(), timing: SubIssueWakeTimingSchema }),
   z.object({ type: z.literal("pull_request"), event: z.enum(["checks_finished", "merged", "conflicts"]) }),
   z.object({ type: z.literal("other_issue"), issue_id: z.string(), state: z.enum(["done", "ended", "in_review", "blocked"]), identifier: z.string().optional() }),
 ]);
@@ -5703,15 +6002,21 @@ export const SystemWakeupSchema = z.object({
   rule: z.literal("child_done"), enabled: z.boolean(), instruction: z.string().default(""),
   default_instruction: z.string().default(""), customized: z.boolean().default(false),
   paused_reason: z.enum(["max_fires", "loop", "rate"]).nullish().catch(null).transform((v) => v ?? null),
+  timing: SubIssueWakeTimingSchema,
   staged: z.boolean(), stage: z.number().int().nullable(), total: z.number().int().nonnegative(),
   remaining: z.number().int().nonnegative(), waiting: z.array(z.string()).default([]),
+  waiting_on: z.array(z.object({
+    identifier: z.string(), reason: z.enum(["running", "queued", "member", "wakeup", "sub_issues"]).or(z.literal("")).catch(""),
+  })).optional().catch(undefined),
+  undelivered: z.number().int().nonnegative().optional().catch(undefined),
+  not_started: z.number().int().nonnegative().optional().catch(undefined),
   target: z.object({ type: z.enum(["agent", "squad", "member"]), id: z.string(), name: z.string() }).nullable().catch(null),
   blocked: z.enum(["", "backlog", "member_assignee", "no_assignee"]).catch(""),
-  workspace_default: z.boolean().default(true),
+  workspace_default: z.boolean().default(true), workspace_timing: SubIssueWakeTimingSchema,
 });
 
 export const WorkspaceSystemWakeupSchema = z.object({
-  rule: z.literal("child_done"), enabled: z.boolean().default(true), instruction: z.string().default(""),
+  rule: z.literal("child_done"), enabled: z.boolean().default(true), timing: SubIssueWakeTimingSchema, instruction: z.string().default(""),
   builtin_instruction: z.string().default(""), customized: z.number().int().nonnegative().default(0),
 });
 
@@ -5736,6 +6041,10 @@ export const IssueWaitingSummaryRowSchema = IssueWakeupSchema.pick({
   // Latest wait boundary across all overlapping active continuations on the
   // issue (null = unbounded, undefined = older server).
   waiting_until: z.string().nullable().optional(),
+  // Optional hydrated issue metadata (absent on older servers).
+  issue_title: z.string().nullable().optional(),
+  issue_identifier: z.string().nullable().optional(),
+  issue_status: z.string().nullable().optional(),
 });
 
 export const WorkspaceWakeupPageSchema = z.object({
@@ -6147,3 +6456,13 @@ export const GithubStarCheckResponseSchema = z.object({
 export const GithubStarActionResponseSchema = z.object({
   ok: z.boolean().catch(false),
 });
+
+export const RecentDesktopClientSchema = z.object({
+  os: z.string(),
+  version: z.string(),
+  last_active_at: z.string(),
+}).loose();
+
+export const RecentDesktopClientsResponseSchema = z.object({
+  clients: z.array(RecentDesktopClientSchema).default([]),
+}).loose();

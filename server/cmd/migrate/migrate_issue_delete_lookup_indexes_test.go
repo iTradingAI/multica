@@ -55,7 +55,7 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 	}
 	for _, table := range []string{
 		"issue_vcs_pull_request", "issue_pr_automation", "issue_pull_request_exclusion",
-		"issue_notify_cursor", "issue_completed_unread_retry", "directed_issue_completion", "issue_environment", "issue_environment_command",
+		"issue_notify_cursor", "issue_pending_report", "issue_completed_unread_retry", "directed_issue_completion", "issue_environment", "issue_environment_command",
 		"issue_environment_config",
 		"issue_description_collab_state", "issue_description_revision",
 	} {
@@ -106,6 +106,8 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 	statements = append(statements,
 		`INSERT INTO agent_task_queue SELECT md5('run-' || i)::uuid, md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 		`INSERT INTO issue_file_touch_backfill SELECT id FROM agent_task_queue`,
+		`INSERT INTO task_context_receipt SELECT issue_id, id FROM agent_task_queue`,
+		`INSERT INTO issue_pending_report SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 		`INSERT INTO issue_completed_unread_retry SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 		`INSERT INTO directed_issue_completion SELECT md5('issue-' || i)::uuid FROM generate_series(7, 8) i`,
 	)
@@ -232,6 +234,8 @@ func TestIssueDeleteLookupIndexesMigrationAndPlans(t *testing.T) {
 		t.Helper()
 		counts := map[string][2]int{}
 		predicates := map[string]string{
+			"issue_pending_report":         "issue_id = $1",
+			"task_context_receipt":         "issue_id = $1",
 			"task_supplement_capability":   "issue_id = $1",
 			"task_supplement":              "issue_id = $1",
 			"issue_unread":                 "issue_id = $1",
@@ -306,7 +310,7 @@ func readNamedQuery(t *testing.T, file, header string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, query, ok := strings.Cut(string(source), "-- name: "+header+"\n")
+	_, query, ok := strings.Cut(strings.ReplaceAll(string(source), "\r\n", "\n"), "-- name: "+header+"\n")
 	if !ok {
 		t.Fatalf("%s: query %q missing", file, header)
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/events"
@@ -38,6 +39,7 @@ func newTurnDeletionIssue(t *testing.T, f *testutil.Fixture) string {
 	t.Helper()
 	issue := f.Issue(t, "Turn cursor deletion")
 	f.Cleanup(t, "DELETE FROM issue_notify_cursor WHERE issue_id = $1", issue)
+	f.Cleanup(t, "DELETE FROM issue_pending_report WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM issue_completed_unread_retry WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM directed_issue_completion WHERE issue_id = $1", issue)
 	f.Cleanup(t, "DELETE FROM inbox_item WHERE issue_id = $1", issue)
@@ -232,7 +234,7 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	if route.name == "workspace" {
 		path = "/api/workspaces/" + f.WorkspaceID
 	}
-	upsert := "RecordPendingAgentComment"
+	upsert := "InsertPendingReport"
 	if settled {
 		upsert = "MarkIssueCommentSettled"
 	}
@@ -250,8 +252,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	}
 	bus := newTurnTestBusWithPool(t, listenerPool)
 	var unreadEvents atomic.Int32
+	var deleted atomic.Bool
 	bus.Subscribe(protocol.EventIssueUnreadChanged, func(e events.Event) {
-		if payload, ok := e.Payload.(map[string]any); ok && payload["issue_id"] == issue {
+		if payload, ok := e.Payload.(map[string]any); ok && payload["issue_id"] == issue && deleted.Load() {
 			unreadEvents.Add(1)
 		}
 	})
@@ -273,6 +276,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	startWriter := func() {
 		workers.Go(func() {
 			bus.Publish(comment)
+			if settled {
+				bus.Publish(complete)
+			}
 			writerDone <- struct{}{}
 		})
 	}
@@ -332,12 +338,15 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		awaitTurnStep(t, ctx, deleteGate.arrived, route.deleteLock)
 		wantComment := comment.Payload.(map[string]any)["comment"].(handler.CommentResponse).ID
 		state := readTurnDeletionCursor(t, issue)
-		wantPending, wantSettled := wantComment, ""
 		if settled {
-			wantPending, wantSettled = "", wantComment
-		}
-		if state.workspace != f.WorkspaceID || state.pending != wantPending || state.settled != wantSettled {
-			t.Fatalf("committed cursor before delete cleanup: %+v", state)
+			if state.workspace != f.WorkspaceID || state.pending != "" || state.settled != wantComment {
+				t.Fatalf("committed cursor before delete cleanup: %+v", state)
+			}
+		} else {
+			pending := pendingReports(t, issue)
+			if len(pending) != 1 || pending[0] != wantComment {
+				t.Fatalf("committed pending reports before delete cleanup: %v", pending)
+			}
 		}
 		deleteGate.release()
 		awaitTurnStep(t, ctx, writerDone, "writer after commit")
@@ -346,6 +355,7 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("DELETE returned %d: %s", response.Code, response.Body.String())
 	}
+	deleted.Store(true)
 	var issueExists, workspaceExists bool
 	err := testPool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM issue WHERE id = $1),
@@ -358,6 +368,9 @@ func testTurnDeletionTiming(t *testing.T, route turnDeletionRoute, timing string
 		t.Helper()
 		if state := readTurnDeletionCursor(t, issue); state != (turnCursorState{}) {
 			t.Errorf("%s: deleted target has a cursor row: %+v", stage, state)
+		}
+		if pending := pendingReports(t, issue); len(pending) != 0 {
+			t.Errorf("%s: deleted target has pending reports: %v", stage, pending)
 		}
 		if n := f.Count(t, "SELECT count(*) FROM issue_unread WHERE issue_id = $1", issue); n != 0 {
 			t.Errorf("%s: deleted target has %d unread rows", stage, n)
@@ -457,17 +470,19 @@ func TestTurnSettlement_SweepDoesNotSettleReplacedPendingTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, _, err := trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
-		f.WorkspaceID, issueID, nil, optionalUUID(scanned.pending), cutoff)
-	if err != nil || result != nil {
+	scan := &db.IssueNotifyCursor{PendingCommentID: optionalUUID(scanned.pending), PendingSince: pgtype.Timestamptz{Time: cutoff.Add(-time.Minute), Valid: true}}
+	result, err := settleScannedReports(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, pgtype.UUID{}, scan)
+	if err != nil || result.delivered != 0 {
 		t.Fatalf("stale sweep must leave the replacement pending, got %v, %v", result, err)
 	}
 	if after := readTurnDeletionCursor(t, issue); after != live {
 		t.Fatalf("stale sweep changed the cursor: before %+v, after %+v", live, after)
 	}
-	result, _, err = trySettleIssueTurn(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
-		f.WorkspaceID, issueID, nil, optionalUUID(live.pending), cutoff)
-	if err != nil || result != nil {
+	scan.PendingCommentID = optionalUUID(live.pending)
+	result, err = settleScannedReports(t.Context(), testPool, db.New(testPool), newTurnTestBus(t),
+		f.WorkspaceID, issueID, pgtype.UUID{}, scan)
+	if err != nil || result.delivered != 0 {
 		t.Fatalf("overdue scan must not settle the same comment after a timestamp refresh, got %v, %v", result, err)
 	}
 	if after := readTurnDeletionCursor(t, issue); after != live {
