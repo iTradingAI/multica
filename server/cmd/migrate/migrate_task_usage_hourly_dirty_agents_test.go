@@ -17,7 +17,7 @@ const taskUsageHourlyDirtyAgents = "1107_task_usage_hourly_recompute_dirty_agent
 
 // newTaskUsageRollupSchema copies the tables the hourly rollup reads and
 // writes, with every index the migrated schema has, and installs the rollup as
-// 957 left it: 102 and 739 create the dirty-queue triggers, 907 and 956 the
+// 977 left it: 102 and 759 create the dirty-queue triggers, 927 and 976 the
 // functions that call rollup_task_usage_hourly_batch.
 func newTaskUsageRollupSchema(t *testing.T, ctx context.Context) (pool *pgxpool.Pool, migrate func(direction string, versions ...string)) {
 	t.Helper()
@@ -46,10 +46,10 @@ func newTaskUsageRollupSchema(t *testing.T, ctx context.Context) (pool *pgxpool.
 	}
 	migrate("up",
 		"102_task_usage_hourly_pipeline",
-		"739_task_usage_hourly_squad_pipeline",
-		"907_task_usage_hourly_rollup_batched",
-		"956_task_usage_hourly_rollup_keep_unprocessed_queue",
-		"957_task_usage_hourly_dirty_wait_order",
+		"759_task_usage_hourly_squad_pipeline",
+		"927_task_usage_hourly_rollup_batched",
+		"976_task_usage_hourly_rollup_keep_unprocessed_queue",
+		"977_task_usage_hourly_dirty_wait_order",
 	)
 	return pool, migrate
 }
@@ -112,9 +112,9 @@ const rawHourlyRollup = `
 	 WHERE atq.runtime_id IS NOT NULL
 	 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8`
 
-// MUL-12666: 1083 recomputes a batch from the usage of its dirty agents
+// MUL-12666: 1107 recomputes a batch from the usage of its dirty agents
 // instead of from every usage row of its hours. On the same data it must write
-// the same task_usage_hourly rows as 957, leave the same rows queued and
+// the same task_usage_hourly rows as 977, leave the same rows queued and
 // report the same row counts, after every batch: the uncapped window, the tick
 // and the drain. Once drained, the rollup must equal the raw usage.
 func TestTaskUsageHourlyDirtyAgentsMatchesPreviousRecompute(t *testing.T) {
