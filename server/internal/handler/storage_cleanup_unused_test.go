@@ -374,12 +374,14 @@ func TestStorageCleanupPreviewSaysItCouldNotCheck(t *testing.T) {
 // storageCleanupIgnoredColumns are the columns TestStorageCleanupCoversEveryContentColumn
 // would otherwise ask ListReferencedAttachments to read, with why it does not.
 var storageCleanupIgnoredColumns = map[string]string{
+	"agent_task_queue.file_claim_snapshot":           "typed claim metadata for local directory bindings",
 	"autopilot_rule_version.config_summary":          "generated summary, not content",
 	"channel_typing_reaction.installation_snapshot":  "connection settings",
 	"chat_session.rolling_summary":                   "summary of chat_message, which is read",
 	"client_usage_daily.provider_summary":            "usage figures",
 	"comment_delivery_obligation.comment_content":    "copy of comment.content, which is read",
 	"doc_revision.content":                           "merge base of a live edit, not shown",
+	"file_touch_execution.claim_snapshot":            "copy of the authorized local directory claim",
 	"github_installation.account_avatar_url":         "GitHub address",
 	"github_pending_installation.account_avatar_url": "GitHub address",
 	"github_pull_request.author_avatar_url":          "GitHub address",
