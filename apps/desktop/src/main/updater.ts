@@ -309,6 +309,11 @@ export function setupAutoUpdater(
     if (!url) throw new Error("No compatible macOS update is available");
     return openExternalSafely(url);
   };
+  // electron-updater installs on quit with a hidden installer. It closes every
+  // process running from the install directory, so an app reopened meanwhile
+  // vanishes without a message, and a failed install is never reported.
+  // quitAfterConfirmation runs the visible installer instead. #11040
+  if (daemonGate) autoUpdater.autoInstallOnAppQuit = false;
   const preferencesFilePath = updaterPreferencesPath(app.getPath("userData"));
   let automaticUpdatesEnabled =
     DEFAULT_UPDATER_PREFERENCES.automaticUpdates;
@@ -506,13 +511,10 @@ export function setupAutoUpdater(
 
   const finish = (install: boolean): void => {
     finishing = true;
-    const previousAutoInstall = autoUpdater.autoInstallOnAppQuit;
-    if (!install) autoUpdater.autoInstallOnAppQuit = false;
     setTimeout(() => {
       if (appQuitting) return;
       finishing = false;
       quitRequested = false;
-      autoUpdater.autoInstallOnAppQuit = previousAutoInstall;
       daemonGate?.resumeAfterAbortedInstall();
     }, INSTALL_QUIT_WATCHDOG_MS);
     if (install) autoUpdater.quitAndInstall(false, true);
@@ -769,12 +771,17 @@ export function setupAutoUpdater(
   return {
     quitUpdate: () => {
       if (restarting) return "manual";
-      return daemonGate && updateReadyToInstall && autoUpdater.autoInstallOnAppQuit ? "automatic" : undefined;
+      // While finishing, the user already accepted or declined this install.
+      return daemonGate && updateReadyToInstall && !finishing ? "automatic" : undefined;
     },
     quitAfterConfirmation: (install) => {
-      // The quit flow already stopped the daemon for an approved install. Also
-      // exclude a Windows download that completed during the prompt.
-      if (daemonGate && !install) autoUpdater.autoInstallOnAppQuit = false;
+      // The quit flow already stopped the daemon for an approved install.
+      if (daemonGate && install) {
+        // build/installer.nsh keeps this install from reopening the app.
+        autoUpdater.autoRunAppAfterInstall = false;
+        autoUpdater.quitAndInstall(false);
+      }
+      // quitAndInstall does not quit when the installer cannot start.
       app.quit();
     },
     checkForUpdates: runManualUpdateCheck,

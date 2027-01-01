@@ -196,6 +196,13 @@ func TestAgentQuestionRecipient_WhoStartedTheChain(t *testing.T) {
 		{"member asked, the run set a wakeup", both, func(t *testing.T, i string) string {
 			return fx.wokenRun(t, i, fx.asker, fx.run(t, i, fx.asker, "direct_human", nil))
 		}, fx.asker},
+		{"member asked, one-shot wakeup", both, func(t *testing.T, i string) string {
+			return fx.run(t, i, fx.asker, "trigger_owner", testutil.Cols{
+				"trigger_evidence_kind":  "issue_wakeup",
+				"delegated_from_task_id": fx.run(t, i, fx.asker, "direct_human", nil),
+				"context":                `{"wakeup_mode":"once"}`,
+			})
+		}, fx.asker},
 		{"member asked, wakeup after wakeup, then a handoff", both, func(t *testing.T, i string) string {
 			first := fx.wokenRun(t, i, fx.asker, fx.handOff(t, i, fx.asker, fx.run(t, i, fx.asker, "direct_human", nil), 1))
 			return fx.handOff(t, i, fx.asker, fx.wokenRun(t, i, fx.asker, first), 1)
@@ -231,6 +238,39 @@ func TestAgentQuestionRecipient_WhoStartedTheChain(t *testing.T) {
 			issueID := fx.issue(t, tc.issue)
 			fx.ask(t, issueID, tc.run(t, issueID), "Merge?", nil)
 			fx.wantOnlyQuestion(t, issueID, tc.want)
+		})
+	}
+}
+
+func TestAgentQuestionRecipient_ParentMustBeLiveAndOnTheIssue(t *testing.T) {
+	fx := newQuestionFixture(t)
+	for _, tc := range []struct {
+		name       string
+		otherIssue bool
+		deleted    bool
+	}{
+		{name: "live parent"},
+		{name: "deleted parent", deleted: true},
+		{name: "parent on another issue", otherIssue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issueID := fx.issue(t, nil)
+			parentIssue := issueID
+			if tc.otherIssue {
+				parentIssue = fx.issue(t, nil)
+			}
+			cols := testutil.Cols{"author_id": fx.ann}
+			if tc.deleted {
+				cols["deleted_at"] = testutil.Raw("now()")
+			}
+			parent := fx.f.Comment(t, parentIssue, "please merge", cols)
+			run := fx.run(t, issueID, fx.asker, "direct_human", nil)
+			fx.ask(t, issueID, run, "Merge?", &parent)
+			want := fx.ann
+			if tc.otherIssue || tc.deleted {
+				want = fx.asker
+			}
+			fx.wantOnlyQuestion(t, issueID, want)
 		})
 	}
 }

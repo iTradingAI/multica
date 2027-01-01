@@ -244,7 +244,7 @@ func ResolveIssueRunRequester(ctx context.Context, q *db.Queries, workspaceID, t
 		return "", pgtype.UUID{}, nil
 	}
 	facts, err := q.GetDelegatedSubscriptionFacts(ctx, db.GetDelegatedSubscriptionFactsParams{
-		OriginTaskID: taskID, WorkspaceID: workspaceID, ThroughWakeups: true,
+		OriginTaskID: taskID, WorkspaceID: workspaceID, ThroughAllWakeups: true,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", pgtype.UUID{}, nil

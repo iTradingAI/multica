@@ -134,6 +134,21 @@ func checkReleaseDDL(ctx context.Context, conn *pgxpool.Conn, version string) (s
 
 // Verified transaction-safe up migrations from the frozen upstream batch.
 var atomicReleaseMigrations = map[string]bool{
+	// Ordinary migrations from the 1091–1108 batch. Concurrent indexes use
+	// their registered cleanup hooks and execute outside transactions.
+	"1091_entitlement_limit_overage_notified_limits": true,
+	"1092_account_suspension":                        true,
+	"1093_share_link_code_hash":                      true,
+	"1095_storage_cleanup_preview_unused":            true,
+	"1097_member_join_source":                        true,
+	"1098_workspace_invitation_revoked_status":       true,
+	"1099_user_acquisition":                          true,
+	"1101_two_factor_run_protection":                 true,
+	"1103_verification_code_send":                    true,
+	"1104_channel_binding_token_user_name":           true,
+	"1106_agent_instruction_change":                  true,
+	"1107_task_usage_hourly_recompute_dirty_agents":  true,
+
 	"799_comment_pinned_at":                   true,
 	"676_runtime_profile_add_amp":             true,
 	"677_inbox_item_snoozed_until":            true,
